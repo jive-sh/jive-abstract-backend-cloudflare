@@ -1,0 +1,51 @@
+{
+  "$schema": "./package.schema.json",
+  "license": "MIT",
+  "name": "jive-abstract-backend-cloudflare",
+  "description": "A Jive abstract for Cloudflare Workers + D1 backends: validates Wrangler config, dry-run builds Worker bundles, audits code and secret hygiene, applies D1 migrations, and deploys via Wrangler with Jive OIDC credentials.",
+  "version": "0.1.0",
+  "type": "module",
+  "peerDependencies": {
+    "effect": "^4.0.0",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@effect/platform-bun": "^4.0.0",
+    "effective-modules": "0.3.1-effect4",
+    "jive-abstract-library": "0.34.0",
+    "jsonc-parser": "^3.3.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.4",
+    "effect": "^4.2.2",
+    "jive-abstract-abstraction": "0.11.0",
+    "typescript": "^5.9.3"
+  },
+  "scripts": {
+    "jive:cicd:build:plan": "jive-abstraction cicd build-plan",
+    "jive:cicd:build": "jive-abstraction cicd build",
+    "jive:cicd:audit": "jive-abstraction cicd audit",
+    "jive:cicd:deploy:plan": "jive-abstraction cicd deploy-plan",
+    "jive:cicd:upload-artifacts": "jive-abstraction cicd upload-artifacts",
+    "jive:cicd:deploy": "jive-abstraction cicd deploy",
+    "dev": "jive-abstraction dev"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "jive": {
+    "library": {
+      "daemons": [],
+      "copy": [
+        "README.md",
+        "tsconfig.json"
+      ]
+    },
+    "abstract": {
+      "replacements": {
+        "example-cloudflare-worker": "packageName"
+      }
+    }
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "$schema": "./package.schema.json",
+  "name": "example-cloudflare-worker",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "A Cloudflare Worker + D1 backend service built and deployed with jive-abstract-backend-cloudflare.",
+  "type": "module",
+  "scripts": {
+    "jive:cicd:build:plan": "jive-backend-cloudflare cicd build-plan",
+    "jive:cicd:build": "jive-backend-cloudflare cicd build",
+    "jive:cicd:audit": "jive-backend-cloudflare cicd audit",
+    "jive:cicd:deploy:plan": "jive-backend-cloudflare cicd deploy-plan",
+    "jive:cicd:upload-artifacts": "jive-backend-cloudflare cicd upload-artifacts",
+    "jive:cicd:deploy": "jive-backend-cloudflare cicd deploy",
+    "dev": "wrangler dev --local"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.4",
+    "jive-abstract-backend-cloudflare": "0.1.0",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.0.0"
+  },
+  "jive": {
+    "cloudflare": {
+      "d1Migrations": true
+    }
+  }
+}
