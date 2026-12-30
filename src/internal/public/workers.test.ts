@@ -4,7 +4,15 @@ import { Effect, Option } from "effect";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { discoverAndValidateWorkers, discoverWorkers, isIgnoredWorkerFile, validateStackEntrypoint, workerSlugToLogicalId } from "./workers";
+import {
+  discoverAndValidateWorkers,
+  discoverWorkers,
+  hasCloudflareVirtualModuleImport,
+  isIgnoredWorkerFile,
+  validateStackEntrypoint,
+  workerImportsCloudflareVirtualModuleSync,
+  workerSlugToLogicalId,
+} from "./workers";
 
 describe("src/workers/*.ts discovery and validation", () => {
   test("workerSlugToLogicalId converts kebab-case slugs to PascalCase", () => {
@@ -51,6 +59,41 @@ describe("src/workers/*.ts discovery and validation", () => {
           exportKind: "named-alchemy-worker",
         },
       ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("detects direct and transitive cloudflare:workers imports while ignoring type-only imports and cycles", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cf-workers-virtual-"));
+    try {
+      const workersDir = join(dir, "src", "workers");
+      mkdirSync(workersDir, { recursive: true });
+      writeFileSync(join(dir, "src", "hub.ts"), 'import { DurableObject } from "cloudflare:workers";\nexport class SyncHub extends DurableObject {}\n');
+      writeFileSync(join(dir, "src", "cycle-a.ts"), 'import { b } from "./cycle-b";\nexport const a = () => b;\n');
+      writeFileSync(join(dir, "src", "cycle-b.ts"), 'import { a } from "./cycle-a";\nexport const b = () => a;\n');
+      const directPath = join(workersDir, "direct.ts");
+      writeFileSync(
+        directPath,
+        'import { DurableObject } from "cloudflare:workers";\nexport class DirectHub extends DurableObject {}\nexport default { fetch() { return new Response("ok"); } };\n',
+      );
+      const transitivePath = join(workersDir, "transitive.ts");
+      writeFileSync(transitivePath, 'export { SyncHub } from "../hub";\nexport default { fetch() { return new Response("ok"); } };\n');
+      const normalPath = join(workersDir, "normal.ts");
+      writeFileSync(
+        normalPath,
+        'import type { WorkerEntrypoint } from "cloudflare:workers";\nimport { a } from "../cycle-a";\nexport default { fetch() { void a; return new Response("ok"); } };\n',
+      );
+
+      expect(workerImportsCloudflareVirtualModuleSync(directPath)).toBe(true);
+      expect(workerImportsCloudflareVirtualModuleSync(transitivePath)).toBe(true);
+      expect(workerImportsCloudflareVirtualModuleSync(normalPath)).toBe(false);
+
+      const directCheck = await Effect.runPromise(hasCloudflareVirtualModuleImport('import { DurableObject } from "cloudflare:workers";', directPath));
+      expect(directCheck).toBe(true);
+
+      const validated = await Effect.runPromise(discoverAndValidateWorkers(dir).pipe(Effect.provide(BunFileSystem.layer)));
+      expect(validated.map((w) => w.name)).toEqual(["direct", "normal", "transitive"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -1,10 +1,14 @@
-import { Effect, Option, Record, Schema, pipe } from "effect";
+import { Array as Arr, Effect, Option, Record, Schema, pipe } from "effect";
+import { D1_DATABASE_ID_PATTERN, DEFAULT_D1_READINESS_INTERVAL_MS, DEFAULT_D1_READINESS_TIMEOUT_MS } from "./manifest";
+
+export { DEFAULT_D1_READINESS_INTERVAL_MS, DEFAULT_D1_READINESS_TIMEOUT_MS };
 
 export const DEFAULT_JIVE_DIRECTORY_URL = "https://api.jive.sh";
 export const CLOUDFLARE_API_TOKEN_ENV = "CLOUDFLARE_API_TOKEN";
 export const CLOUDFLARE_ACCOUNT_ID_ENV = "CLOUDFLARE_ACCOUNT_ID";
 export const ALCHEMY_STAGE_ENV = "ALCHEMY_STAGE";
 export const JIVE_CLOUDFLARE_CONNECTION_ENV = "JIVE_CLOUDFLARE_CONNECTION";
+export const JIVE_CLOUDFLARE_D1_READINESS_IDS_ENV = "JIVE_CLOUDFLARE_D1_READINESS_IDS";
 export const JIVE_DIRECTORY_URL_ENV = "JIVE_DIRECTORY_URL";
 export const ACTIONS_ID_TOKEN_REQUEST_URL_ENV = "ACTIONS_ID_TOKEN_REQUEST_URL";
 export const ACTIONS_ID_TOKEN_REQUEST_TOKEN_ENV = "ACTIONS_ID_TOKEN_REQUEST_TOKEN";
@@ -28,9 +32,22 @@ export type HttpFetch = (input: string | URL, init: RequestInit) => Promise<Resp
 export interface IssueCredentialsInput {
   readonly organization: string;
   readonly stackName: string;
+  readonly maybeDeploymentName: Option.Option<string>;
   readonly maybeConnection: Option.Option<string>;
   readonly environment: Readonly<Record<string, string>>;
   readonly fetchFn: HttpFetch;
+  readonly now: () => number;
+}
+
+/** Inputs to `waitForD1Access`. */
+export interface WaitForD1AccessInput {
+  readonly accountId: string;
+  readonly apiToken: string;
+  readonly databaseId: string;
+  readonly timeoutMs: number;
+  readonly intervalMs: number;
+  readonly fetchFn: HttpFetch;
+  readonly sleep: (ms: number) => Promise<void>;
   readonly now: () => number;
 }
 
@@ -68,6 +85,27 @@ function nonEmptyEnv(env: Readonly<Record<string, string>>, key: string): Option
 /** True when both `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` are set and non-empty. */
 export function hasEnvironmentCloudflareCredentials(env: Readonly<Record<string, string>>): boolean {
   return Option.isSome(nonEmptyEnv(env, CLOUDFLARE_API_TOKEN_ENV)) && Option.isSome(nonEmptyEnv(env, CLOUDFLARE_ACCOUNT_ID_ENV));
+}
+
+/**
+ * Parses `JIVE_CLOUDFLARE_D1_READINESS_IDS` (comma- or whitespace-separated D1 database IDs) from the environment,
+ * validating every database ID against `D1_DATABASE_ID_PATTERN` and deduplicating the result.
+ */
+export function parseD1ReadinessDatabaseIdsEnv(env: Readonly<Record<string, string>>): Effect.Effect<ReadonlyArray<string>, string> {
+  const maybeRaw = nonEmptyEnv(env, JIVE_CLOUDFLARE_D1_READINESS_IDS_ENV);
+  if (Option.isNone(maybeRaw)) {
+    return Effect.succeed([]);
+  }
+  const tokens = maybeRaw.value
+    .split(/[\s,]+/)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  for (const token of tokens) {
+    if (!D1_DATABASE_ID_PATTERN.test(token)) {
+      return Effect.fail(`Invalid D1 database ID "${token}" in ${JIVE_CLOUDFLARE_D1_READINESS_IDS_ENV}: expected alphanumeric characters and hyphens only.`);
+    }
+  }
+  return Effect.succeed(Arr.dedupe(tokens));
 }
 
 function requestJson(input: {
@@ -115,6 +153,7 @@ function requestJson(input: {
  */
 export function issueJiveCloudflareCredentials(input: IssueCredentialsInput): Effect.Effect<CloudflareCredentials, string> {
   return Effect.gen(function* () {
+    const grantInstance = Option.getOrElse(input.maybeDeploymentName, () => input.stackName);
     const maybeConnection = Option.orElse(input.maybeConnection, () => nonEmptyEnv(input.environment, JIVE_CLOUDFLARE_CONNECTION_ENV));
     if (Option.isNone(maybeConnection) || !CONNECTION_PATTERN.test(maybeConnection.value)) {
       return yield* Effect.fail(
@@ -175,7 +214,7 @@ export function issueJiveCloudflareCredentials(input: IssueCredentialsInput): Ef
         connection: maybeConnection.value,
         grant: {
           resourceType: "deployment",
-          instance: input.stackName,
+          instance: grantInstance,
           permission: "deploy",
         },
       }),
@@ -185,16 +224,16 @@ export function issueJiveCloudflareCredentials(input: IssueCredentialsInput): Ef
     const maybeRefusal = Schema.decodeUnknownOption(IssueRefusalSchema)(issueRaw);
     if (Option.isSome(maybeRefusal)) {
       const sanitizedReason = maybeRefusal.value.reason.replace(/[\r\n]/g, " ");
-      return yield* Effect.fail(`Jive deployment ${maybeRefusal.value.status} for ${input.stackName}. ${sanitizedReason}`);
+      return yield* Effect.fail(`Jive deployment ${maybeRefusal.value.status} for ${grantInstance}. ${sanitizedReason}`);
     }
 
     const issued = yield* pipe(
       Schema.decodeUnknownEffect(IssuedCredentialsSchema)(issueRaw),
-      Effect.mapError(() => `Jive did not issue a valid deployment credential for ${input.stackName}.`),
+      Effect.mapError(() => `Jive did not issue a valid deployment credential for ${grantInstance}.`),
     );
 
     if (issued.expiresAt <= input.now()) {
-      return yield* Effect.fail(`Jive issued an already-expired deployment credential for ${input.stackName}.`);
+      return yield* Effect.fail(`Jive issued an already-expired deployment credential for ${grantInstance}.`);
     }
 
     return {
@@ -233,6 +272,54 @@ export function resolveCloudflareCredentials(input: IssueCredentialsInput): Effe
   }
 
   return issueJiveCloudflareCredentials(input);
+}
+
+/**
+ * Polls Cloudflare D1 (`SELECT 1`) until a freshly issued Jive OIDC API token receives HTTP 200.
+ * Freshly minted Cloudflare account tokens can return HTTP 403 / Authentication Error 10000 for several seconds
+ * before propagating to D1, which otherwise causes Alchemy's `D1/ApplyMigrations` step to fail transiently.
+ */
+export function waitForD1Access(input: WaitForD1AccessInput): Effect.Effect<void, string> {
+  return Effect.gen(function* () {
+    if (!D1_DATABASE_ID_PATTERN.test(input.databaseId)) {
+      return yield* Effect.fail(`Invalid D1 database ID "${input.databaseId}": expected alphanumeric characters and hyphens only.`);
+    }
+
+    const url = `https://api.cloudflare.com/client/v4/accounts/${input.accountId}/d1/database/${input.databaseId}/query`;
+    const deadline = input.now() + input.timeoutMs;
+
+    for (;;) {
+      const maybeRefusal = yield* Effect.tryPromise({
+        try: async () => {
+          const response = await input.fetchFn(url, {
+            method: "POST",
+            redirect: "error",
+            signal: AbortSignal.timeout(10_000),
+            headers: {
+              Authorization: `Bearer ${input.apiToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ sql: "SELECT 1" }),
+          });
+          return response.status === 200 ? Option.none<string>() : Option.some(`HTTP ${response.status}`);
+        },
+        catch: (cause) => (cause instanceof Error ? cause.message : String(cause)),
+      }).pipe(Effect.catch((message) => Effect.succeed(Option.some(message))));
+
+      if (Option.isNone(maybeRefusal)) return;
+
+      if (input.now() >= deadline || input.now() + input.intervalMs > deadline) {
+        return yield* Effect.fail(
+          `The deploy token never became usable for D1 database "${input.databaseId}": Cloudflare still refused it after ${input.timeoutMs / 1000}s (${maybeRefusal.value}).`,
+        );
+      }
+
+      yield* Effect.log(
+        `Cloudflare does not accept the new deploy token for D1 database "${input.databaseId}" yet (${maybeRefusal.value}); retrying in ${input.intervalMs / 1000}s.`,
+      );
+      yield* Effect.promise(() => input.sleep(input.intervalMs));
+    }
+  });
 }
 
 /**

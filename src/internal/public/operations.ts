@@ -1,14 +1,23 @@
-import { Effect, FileSystem, Formatter, type Layer, Option, Record, Schema, pipe } from "effect";
+import { Array as Arr, Effect, FileSystem, Formatter, type Layer, Option, Record, Schema, pipe } from "effect";
 import { OSPlatform, type OSPlatformImpl, SPAWN_PROCESS_DEFAULTS, type PipelineContext, type ProcessResult } from "jive-abstract-library";
 import { resolve } from "node:path";
 import {
   buildAlchemyDeployEnv,
   hasEnvironmentCloudflareCredentials,
+  parseD1ReadinessDatabaseIdsEnv,
   resolveCloudflareCredentials,
+  waitForD1Access,
   type CloudflareCredentials,
   type HttpFetch,
 } from "./credentials";
-import { DEFAULT_DIST_DIR, DEFAULT_STACK_ENTRYPOINT, JIVE_ALCHEMY_OFFLINE_STATE_ENV, type CloudflareConfig } from "./manifest";
+import {
+  DEFAULT_D1_READINESS_INTERVAL_MS,
+  DEFAULT_D1_READINESS_TIMEOUT_MS,
+  DEFAULT_DIST_DIR,
+  DEFAULT_STACK_ENTRYPOINT,
+  JIVE_ALCHEMY_OFFLINE_STATE_ENV,
+  type CloudflareConfig,
+} from "./manifest";
 import { resolveDeployStage } from "./plans";
 import { auditBackendSecrets, formatPlaintextSecretFindings } from "./secrets-audit";
 import { discoverAndValidateWorkers, validateStackEntrypoint, type ValidatedStackEntrypoint, type ValidatedWorker } from "./workers";
@@ -76,6 +85,13 @@ export interface VerifyBuildArtifactsResult {
   readonly fileCount: number;
 }
 
+/** Resolved D1 OIDC token-readiness polling configuration. */
+export interface ResolvedD1ReadinessConfig {
+  readonly databaseIds: ReadonlyArray<string>;
+  readonly timeoutMs: number;
+  readonly intervalMs: number;
+}
+
 /** Inputs to `deployBackend`. */
 export interface DeployBackendInput {
   readonly rootDir: string;
@@ -85,6 +101,7 @@ export interface DeployBackendInput {
   readonly context: PipelineContext;
   readonly env: Readonly<Record<string, string>>;
   readonly fetchFn: HttpFetch;
+  readonly sleep: (ms: number) => Promise<void>;
   readonly now: () => number;
   readonly maskSecret: (secret: string) => void;
 }
@@ -100,6 +117,10 @@ export interface DeployBackendResult {
 }
 
 const defaultFetch: HttpFetch = (input, init) => fetch(input, init);
+const defaultSleep = (ms: number): Promise<void> =>
+  new Promise((resolveTimer) => {
+    setTimeout(resolveTimer, ms);
+  });
 
 const OFFLINE_VERIFY_SCRIPT = [
   'import * as Alchemist from "alchemy/Alchemist";',
@@ -122,6 +143,60 @@ function formatProcessFailure(label: string, result: ProcessResult): string {
   if (detail.length === 0) return `${label} exited with code ${result.exitCode}`;
   const trimmed = detail.length > QUOTED_STDERR_LIMIT ? `…${detail.slice(-QUOTED_STDERR_LIMIT)}` : detail;
   return `${label} exited with code ${result.exitCode}:\n${trimmed}`;
+}
+
+/**
+ * Resolves D1 readiness database IDs and polling intervals from per-environment config, top-level `jive.cloudflare`
+ * (`d1DatabaseId` / `d1ReadinessDatabaseIds`), and `JIVE_CLOUDFLARE_D1_READINESS_IDS`.
+ */
+export function resolveD1ReadinessConfig(input: {
+  readonly cloudflare: CloudflareConfig;
+  readonly environment: string;
+  readonly env: Readonly<Record<string, string>>;
+}): Effect.Effect<ResolvedD1ReadinessConfig, string> {
+  return Effect.gen(function* () {
+    const maybeEnvConfig = Option.flatMap(input.cloudflare.environments, (envs) => Record.get(envs, input.environment));
+    const envIdsFromSingle = Option.match(
+      Option.flatMap(maybeEnvConfig, (cfg) => cfg.d1DatabaseId),
+      { onNone: (): ReadonlyArray<string> => [], onSome: (id) => [id] },
+    );
+    const envIdsFromList = Option.getOrElse(
+      Option.flatMap(maybeEnvConfig, (cfg) => cfg.d1ReadinessDatabaseIds),
+      (): ReadonlyArray<string> => [],
+    );
+    const envConfiguredIds = [...envIdsFromSingle, ...envIdsFromList];
+
+    const topIdsFromSingle = Option.match(input.cloudflare.d1DatabaseId, {
+      onNone: (): ReadonlyArray<string> => [],
+      onSome: (id) => [id],
+    });
+    const topIdsFromList = Option.getOrElse(input.cloudflare.d1ReadinessDatabaseIds, (): ReadonlyArray<string> => []);
+    const configDatabaseIds = envConfiguredIds.length > 0 ? envConfiguredIds : [...topIdsFromSingle, ...topIdsFromList];
+
+    const envVarDatabaseIds = yield* parseD1ReadinessDatabaseIdsEnv(input.env);
+    const databaseIds = Arr.dedupe([...configDatabaseIds, ...envVarDatabaseIds]);
+
+    const timeoutMs = Option.getOrElse(
+      Option.orElse(
+        Option.flatMap(maybeEnvConfig, (cfg) => cfg.d1ReadinessTimeoutMs),
+        () => input.cloudflare.d1ReadinessTimeoutMs,
+      ),
+      () => DEFAULT_D1_READINESS_TIMEOUT_MS,
+    );
+    const intervalMs = Option.getOrElse(
+      Option.orElse(
+        Option.flatMap(maybeEnvConfig, (cfg) => cfg.d1ReadinessIntervalMs),
+        () => input.cloudflare.d1ReadinessIntervalMs,
+      ),
+      () => DEFAULT_D1_READINESS_INTERVAL_MS,
+    );
+
+    return {
+      databaseIds,
+      timeoutMs,
+      intervalMs,
+    };
+  });
 }
 
 /**
@@ -333,9 +408,10 @@ export function verifyBuildArtifacts(input: VerifyBuildArtifactsInput): Effect.E
 /**
  * Full Alchemy Cloudflare deployment orchestration:
  * 1. Audits `alchemy.run.ts`, `src/workers/*.ts`, and secret hygiene.
- * 2. Resolves target Alchemy stage and per-environment overrides (`adopt`, `force`, `connection`).
+ * 2. Resolves target Alchemy stage and per-environment overrides (`adopt`, `force`, `connection`, `deploymentName`, D1 readiness).
  * 3. Resolves Cloudflare credentials (`CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` or Jive OIDC).
- * 4. Runs `alchemy deploy --yes --no-input --stage <stage>` under Bun via `OSPlatform`.
+ * 4. If using freshly minted Jive OIDC credentials and D1 readiness database IDs are configured, polls Cloudflare D1 (`SELECT 1`) until HTTP 200.
+ * 5. Runs `alchemy deploy --yes --no-input --stage <stage>` under Bun via `OSPlatform`.
  */
 export function deployBackend(input: DeployBackendInput): Effect.Effect<DeployBackendResult, string, FileSystem.FileSystem | OSPlatformService> {
   return Effect.gen(function* () {
@@ -346,6 +422,10 @@ export function deployBackend(input: DeployBackendInput): Effect.Effect<DeployBa
     const maybeConnection = Option.orElse(
       Option.flatMap(maybeEnvConfig, (cfg) => cfg.connection),
       () => input.cloudflare.connection,
+    );
+    const maybeDeploymentName = Option.orElse(
+      Option.flatMap(maybeEnvConfig, (cfg) => cfg.deploymentName),
+      () => input.cloudflare.deploymentName,
     );
     const adopt = Option.getOrElse(
       Option.flatMap(maybeEnvConfig, (cfg) => cfg.adopt),
@@ -361,16 +441,37 @@ export function deployBackend(input: DeployBackendInput): Effect.Effect<DeployBa
       cloudflare: input.cloudflare,
       environment: input.environment,
     });
+    const d1Readiness = yield* resolveD1ReadinessConfig({
+      cloudflare: input.cloudflare,
+      environment: input.environment,
+      env: input.env,
+    });
 
     const credentials = yield* resolveCloudflareCredentials({
       organization,
       stackName: input.packageName,
+      maybeDeploymentName,
       maybeConnection,
       environment: input.env,
       fetchFn: input.fetchFn,
       now: input.now,
     });
     input.maskSecret(credentials.apiToken);
+
+    if (credentials.source === "jive-oidc") {
+      for (const databaseId of d1Readiness.databaseIds) {
+        yield* waitForD1Access({
+          accountId: credentials.accountId,
+          apiToken: credentials.apiToken,
+          databaseId,
+          timeoutMs: d1Readiness.timeoutMs,
+          intervalMs: d1Readiness.intervalMs,
+          fetchFn: input.fetchFn,
+          sleep: input.sleep,
+          now: input.now,
+        });
+      }
+    }
 
     const childEnv = buildAlchemyDeployEnv(input.env, credentials, stage);
     const deployArgs = [
@@ -413,6 +514,7 @@ export function deployBackend(input: DeployBackendInput): Effect.Effect<DeployBa
 /** Default runtime dependencies for `deployBackend` when invoked from the CLI. */
 export const DEFAULT_DEPLOY_RUNTIME = {
   fetchFn: defaultFetch,
+  sleep: defaultSleep,
   now: () => Date.now(),
   maskSecret: (secret: string) => {
     if (Option.contains(Option.fromUndefinedOr(process.env["GITHUB_ACTIONS"]), "true")) {

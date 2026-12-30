@@ -92,7 +92,7 @@ describe("jive-abstract-backend-cloudflare starter template", () => {
       symlinkSync(join(REPO_ROOT, "src"), join(selfPkgDir, "src"));
       symlinkSync(join(REPO_ROOT, "tsconfig.json"), join(selfPkgDir, "tsconfig.json"));
 
-      const tscResult = Bun.spawnSync(["bun", "x", "tsc", "--noEmit"], {
+      const tscResult = Bun.spawnSync(["bun", join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc"), "--noEmit"], {
         cwd: sandbox,
         stdout: "pipe",
         stderr: "pipe",
@@ -112,7 +112,7 @@ describe("jive-abstract-backend-cloudflare starter template", () => {
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 60_000);
 
   test("src/template/ builds cleanly into EJS template files via jive-abstract-abstraction", async () => {
     const sandbox = mkdtempSync(join(tmpdir(), "cf-template-build-"));

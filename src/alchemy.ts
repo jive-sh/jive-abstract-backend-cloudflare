@@ -5,7 +5,13 @@ import { type Config, Effect, type Layer, Option, Predicate, Record } from "effe
 import { currentEnvironment } from "jive-abstract-library";
 import { pathToFileURL } from "node:url";
 import { JIVE_ALCHEMY_OFFLINE_STATE_ENV } from "./internal/public/manifest";
-import { discoverWorkersSync, type DiscoveredWorker } from "./internal/public/workers";
+import {
+  CLOUDFLARE_VIRTUAL_MODULE_PREFIX,
+  discoverWorkersSync,
+  scanWorkerExportsSync,
+  workerImportsCloudflareVirtualModuleSync,
+  type DiscoveredWorker,
+} from "./internal/public/workers";
 
 export { JIVE_ALCHEMY_OFFLINE_STATE_ENV };
 
@@ -19,6 +25,17 @@ export type CloudflareProvidedServices = Layer.Success<ReturnType<typeof Cloudfl
 
 /** Provider services from `Cloudflare.providers()` accepted by `Alchemy.Stack`. */
 export type CloudflareStackProviderServices = Extract<CloudflareProvidedServices, Alchemy.ProviderServices>;
+
+/**
+ * How `registerDiscoveredWorkers` registers `src/workers/*.ts` files:
+ * - `"auto"` (default): detects `cloudflare:*` virtual module imports (direct or transitive) and registers those
+ *   Workers externally without loading them in Bun; otherwise imports the module to support Effect-native
+ *   `Cloudflare.Worker` exports and plain `{ fetch }` handlers (with automatic external fallback on `cloudflare:*`
+ *   resolution errors).
+ * - `"external"`: never dynamically imports Worker files in Bun; registers every discovered Worker directly as
+ *   `Cloudflare.Worker(logicalId, { ...workerProps, main: "./src/workers/<name>.ts" })`.
+ */
+export type WorkerRegistrationMode = "auto" | "external";
 
 /** Options for `createCloudflareStack`. */
 export interface CloudflareStackOptions<ROut = CloudflareProvidedServices> {
@@ -41,13 +58,15 @@ export interface RegisterDiscoveredWorkersOptions {
   readonly maybeRootDir: Option.Option<string>;
   readonly maybeWorkersDir: Option.Option<string>;
   readonly workerProps: Readonly<Record<string, Omit<Cloudflare.WorkerProps, "main">>>;
+  readonly mode: WorkerRegistrationMode;
 }
 
-/** Default options for `registerDiscoveredWorkers`: scans `src/workers/*.ts` under `process.cwd()`. */
+/** Default options for `registerDiscoveredWorkers`: scans `src/workers/*.ts` under `process.cwd()` in `"auto"` mode. */
 export const DEFAULT_REGISTER_WORKERS_OPTIONS: RegisterDiscoveredWorkersOptions = {
   maybeRootDir: Option.none(),
   maybeWorkersDir: Option.none(),
   workerProps: {},
+  mode: "auto",
 };
 
 /** Options for `defineCloudflareBackend`. */
@@ -58,6 +77,8 @@ export const DEFAULT_CLOUDFLARE_BACKEND_OPTIONS: CloudflareBackendOptions = {
   ...DEFAULT_CLOUDFLARE_STACK_OPTIONS,
   ...DEFAULT_REGISTER_WORKERS_OPTIONS,
 };
+
+const CLOUDFLARE_VIRTUAL_SPECIFIER_ERROR_PATTERN = /\bcloudflare:[a-z0-9_-]+/i;
 
 function hasStringLogicalId(value: object): value is { readonly LogicalId: string } {
   return "LogicalId" in value && typeof value.LogicalId === "string" && value.LogicalId.length > 0;
@@ -82,6 +103,18 @@ function readNamespaceEntries(moduleNamespace: unknown): ReadonlyArray<readonly 
 function readDefaultExport(moduleNamespace: unknown): Option.Option<unknown> {
   if (!Predicate.isObject(moduleNamespace) || !("default" in moduleNamespace)) return Option.none();
   return Option.fromUndefinedOr(moduleNamespace["default"]);
+}
+
+function isCloudflareVirtualModuleImportError(cause: unknown): boolean {
+  if (Predicate.isObject(cause)) {
+    if ("specifier" in cause && typeof cause["specifier"] === "string" && cause["specifier"].startsWith(CLOUDFLARE_VIRTUAL_MODULE_PREFIX)) {
+      return true;
+    }
+    if ("message" in cause && typeof cause["message"] === "string" && CLOUDFLARE_VIRTUAL_SPECIFIER_ERROR_PATTERN.test(cause["message"])) {
+      return true;
+    }
+  }
+  return CLOUDFLARE_VIRTUAL_SPECIFIER_ERROR_PATTERN.test(String(cause));
 }
 
 /**
@@ -126,13 +159,76 @@ export function createCloudflareStack<A, Req extends Alchemy.StackServices | Clo
   });
 }
 
-function registerSingleWorker(
+function registerExternalWorker(
   worker: DiscoveredWorker,
   existingResources: Readonly<Record<string, unknown>>,
   workerProps: Readonly<Record<string, Omit<Cloudflare.WorkerProps, "main">>>,
 ): Effect.Effect<Option.Option<Cloudflare.Worker>, never, Cloudflare.Providers> {
   return Effect.gen(function* () {
-    const moduleNamespace: unknown = yield* Effect.promise(() => import(pathToFileURL(worker.absolutePath).href));
+    if (Object.hasOwn(existingResources, worker.logicalId)) {
+      return Option.none();
+    }
+    const extraProps = Option.getOrElse(Record.get(workerProps, worker.name), (): Omit<Cloudflare.WorkerProps, "main"> => ({}));
+    const registered = yield* Cloudflare.Worker(worker.logicalId, {
+      ...extraProps,
+      main: `./${worker.relativePath}`,
+    });
+    return Option.some(registered);
+  });
+}
+
+function registerCloudflareVirtualModuleWorker(
+  worker: DiscoveredWorker,
+  existingResources: Readonly<Record<string, unknown>>,
+  workerProps: Readonly<Record<string, Omit<Cloudflare.WorkerProps, "main">>>,
+): Effect.Effect<Option.Option<Cloudflare.Worker>, never, Cloudflare.Providers> {
+  return Effect.gen(function* () {
+    if (Object.hasOwn(existingResources, worker.logicalId)) {
+      return Option.none();
+    }
+    const exports = yield* Effect.try({
+      try: () => scanWorkerExportsSync(worker.absolutePath),
+      catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+    }).pipe(Effect.orDie);
+    if (!exports.includes("default")) {
+      return yield* Effect.die(
+        new Error(
+          `Worker entrypoint "${worker.relativePath}" imports a Cloudflare virtual module (${CLOUDFLARE_VIRTUAL_MODULE_PREFIX}*) and must export a default Worker handler.`,
+        ),
+      );
+    }
+    return yield* registerExternalWorker(worker, existingResources, workerProps);
+  });
+}
+
+function registerSingleWorker(
+  worker: DiscoveredWorker,
+  existingResources: Readonly<Record<string, unknown>>,
+  workerProps: Readonly<Record<string, Omit<Cloudflare.WorkerProps, "main">>>,
+  mode: WorkerRegistrationMode,
+): Effect.Effect<Option.Option<Cloudflare.Worker>, never, Cloudflare.Providers> {
+  return Effect.gen(function* () {
+    if (mode === "external") {
+      return yield* registerExternalWorker(worker, existingResources, workerProps);
+    }
+
+    if (workerImportsCloudflareVirtualModuleSync(worker.absolutePath)) {
+      return yield* registerCloudflareVirtualModuleWorker(worker, existingResources, workerProps);
+    }
+
+    const importResult = yield* Effect.tryPromise({
+      try: (): Promise<unknown> => import(pathToFileURL(worker.absolutePath).href),
+      catch: (cause) => cause,
+    }).pipe(Effect.result);
+
+    if (importResult._tag === "Failure") {
+      if (isCloudflareVirtualModuleImportError(importResult.failure)) {
+        return yield* registerCloudflareVirtualModuleWorker(worker, existingResources, workerProps);
+      }
+      return yield* Effect.die(importResult.failure);
+    }
+
+    const moduleNamespace = importResult.success;
     const maybeDefault = readDefaultExport(moduleNamespace);
 
     if (Option.isSome(maybeDefault)) {
@@ -145,15 +241,7 @@ function registerSingleWorker(
         return Option.some(registered);
       }
       if (isPlainWorkerHandlerModule(defaultExport)) {
-        if (Object.hasOwn(existingResources, worker.logicalId)) {
-          return Option.none();
-        }
-        const extraProps = Option.getOrElse(Record.get(workerProps, worker.name), (): Omit<Cloudflare.WorkerProps, "main"> => ({}));
-        const registered = yield* Cloudflare.Worker(worker.logicalId, {
-          ...extraProps,
-          main: `./${worker.relativePath}`,
-        });
-        return Option.some(registered);
+        return yield* registerExternalWorker(worker, existingResources, workerProps);
       }
     }
 
@@ -183,7 +271,9 @@ function registerSingleWorker(
 
 /**
  * Discovers every `src/workers/*.ts` entrypoint and registers each Worker into the current Alchemy stack.
- * Supports Effect-native `Cloudflare.Worker` default/named exports and standard async `{ fetch }` Workers.
+ * Supports Effect-native `Cloudflare.Worker` default/named exports, standard async `{ fetch }` Workers, and
+ * Workers importing `cloudflare:*` virtual modules (e.g. `DurableObject` from `cloudflare:workers`) without
+ * forcing Bun to evaluate Cloudflare runtime virtual modules at stack load time.
  * Any Worker whose Alchemy `LogicalId` was already registered in the current stack is skipped.
  */
 export function registerDiscoveredWorkers(
@@ -199,7 +289,7 @@ export function registerDiscoveredWorkers(
 
     const registered: Record<string, Cloudflare.Worker> = {};
     for (const worker of discovered) {
-      const maybeRegistered = yield* registerSingleWorker(worker, stack.resources, options.workerProps);
+      const maybeRegistered = yield* registerSingleWorker(worker, stack.resources, options.workerProps, options.mode);
       if (Option.isSome(maybeRegistered)) {
         registered[worker.name] = maybeRegistered.value;
       }

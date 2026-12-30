@@ -1,10 +1,13 @@
 import { Effect, FileSystem, Option, pipe } from "effect";
-import { existsSync, readdirSync, statSync } from "node:fs";
-import { posix, relative, resolve, sep } from "node:path";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { dirname, extname, posix, relative, resolve, sep } from "node:path";
 import { DEFAULT_STACK_ENTRYPOINT, DEFAULT_WORKERS_DIR } from "./manifest";
 
 /** Default source directory for Cloudflare Worker entrypoints (`src/workers/*.ts`). */
 export const WORKERS_SOURCE_DIR = DEFAULT_WORKERS_DIR;
+
+/** Specifier prefix for Cloudflare Workers runtime virtual modules (e.g. `cloudflare:workers`, `cloudflare:sockets`). */
+export const CLOUDFLARE_VIRTUAL_MODULE_PREFIX = "cloudflare:";
 
 /**
  * Valid Worker slug pattern: lowercase letters, digits, and single internal hyphens (`[a-z0-9-]+`),
@@ -71,11 +74,116 @@ function toPosixRelative(rootDir: string, absolutePath: string): string {
   return relative(rootDir, absolutePath).split(sep).join(posix.sep);
 }
 
+function loaderForFilePath(filePath: string): "ts" | "tsx" | "js" | "jsx" {
+  const ext = extname(filePath).toLowerCase();
+  if (ext === ".tsx") return "tsx";
+  if (ext === ".jsx") return "jsx";
+  if (ext === ".js" || ext === ".mjs" || ext === ".cjs") return "js";
+  return "ts";
+}
+
 function scanModuleExports(sourceText: string, filePath: string): Effect.Effect<ReadonlyArray<string>, string> {
   return Effect.try({
-    try: () => new Bun.Transpiler({ loader: "ts" }).scan(sourceText).exports,
+    try: () => new Bun.Transpiler({ loader: loaderForFilePath(filePath) }).scan(sourceText).exports,
     catch: (cause) => `Failed to parse TypeScript in ${filePath}: ${cause instanceof Error ? cause.message : String(cause)}`,
   });
+}
+
+/** Returns true when `sourceText` has a runtime import/re-export targeting a `cloudflare:*` virtual module (e.g. `cloudflare:workers`). */
+export function hasCloudflareVirtualModuleImport(sourceText: string, filePath: string): Effect.Effect<boolean, string> {
+  return Effect.try({
+    try: () =>
+      new Bun.Transpiler({ loader: loaderForFilePath(filePath) })
+        .scan(sourceText)
+        .imports.some((entry) => entry.path.startsWith(CLOUDFLARE_VIRTUAL_MODULE_PREFIX)),
+    catch: (cause) => `Failed to parse TypeScript in ${filePath}: ${cause instanceof Error ? cause.message : String(cause)}`,
+  });
+}
+
+/** Synchronously scans exported names from a Worker module file without executing it in Bun. */
+export function scanWorkerExportsSync(filePath: string): ReadonlyArray<string> {
+  const sourceText = readFileSync(filePath, "utf8");
+  return new Bun.Transpiler({ loader: loaderForFilePath(filePath) }).scan(sourceText).exports;
+}
+
+function isRegularFile(candidatePath: string): boolean {
+  return existsSync(candidatePath) && statSync(candidatePath).isFile();
+}
+
+function resolveLocalImportPath(fromFile: string, specifier: string): Option.Option<string> {
+  if (!specifier.startsWith("./") && !specifier.startsWith("../")) {
+    return Option.none();
+  }
+  const base = resolve(dirname(fromFile), specifier);
+  const candidates: Array<string> = [base];
+
+  if (base.endsWith(".js")) {
+    const stem = base.slice(0, -".js".length);
+    candidates.push(`${stem}.ts`, `${stem}.tsx`);
+  } else if (base.endsWith(".mjs")) {
+    candidates.push(`${base.slice(0, -".mjs".length)}.mts`);
+  } else if (base.endsWith(".cjs")) {
+    candidates.push(`${base.slice(0, -".cjs".length)}.cts`);
+  }
+
+  candidates.push(
+    `${base}.ts`,
+    `${base}.tsx`,
+    `${base}.mts`,
+    `${base}.js`,
+    `${base}.mjs`,
+    resolve(base, "index.ts"),
+    resolve(base, "index.tsx"),
+    resolve(base, "index.mts"),
+    resolve(base, "index.js"),
+    resolve(base, "index.mjs"),
+  );
+
+  for (const candidate of candidates) {
+    if (isRegularFile(candidate)) {
+      return Option.some(candidate);
+    }
+  }
+  return Option.none();
+}
+
+function readFileImportsSync(filePath: string): ReadonlyArray<{ readonly path: string }> {
+  try {
+    const sourceText = readFileSync(filePath, "utf8");
+    return new Bun.Transpiler({ loader: loaderForFilePath(filePath) }).scan(sourceText).imports;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Synchronously scans a Worker entrypoint and its local relative import graph to detect runtime imports of
+ * Cloudflare virtual modules (e.g. `cloudflare:workers`, `cloudflare:sockets`), so `registerDiscoveredWorkers`
+ * can register the Worker externally without crashing Bun's module loader.
+ */
+export function workerImportsCloudflareVirtualModuleSync(entryAbsolutePath: string): boolean {
+  const visited = new Set<string>();
+  const queue: Array<string> = [resolve(entryAbsolutePath)];
+
+  while (queue.length > 0) {
+    const maybeCurrent = Option.fromUndefinedOr(queue.shift());
+    if (Option.isNone(maybeCurrent)) continue;
+    const current = maybeCurrent.value;
+    if (visited.has(current) || !isRegularFile(current)) continue;
+    visited.add(current);
+
+    for (const entry of readFileImportsSync(current)) {
+      if (entry.path.startsWith(CLOUDFLARE_VIRTUAL_MODULE_PREFIX)) {
+        return true;
+      }
+      const maybeResolved = resolveLocalImportPath(current, entry.path);
+      if (Option.isSome(maybeResolved) && !visited.has(maybeResolved.value)) {
+        queue.push(maybeResolved.value);
+      }
+    }
+  }
+
+  return false;
 }
 
 /**

@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   DEFAULT_CLOUDFLARE_BACKEND_OPTIONS,
+  DEFAULT_REGISTER_WORKERS_OPTIONS,
   JIVE_ALCHEMY_OFFLINE_STATE_ENV,
   createCloudflareStack,
   defineCloudflareBackend,
@@ -80,6 +81,88 @@ describe("Alchemy Cloudflare stack boilerplate helpers", () => {
     }
   });
 
+  test("defineCloudflareBackend registers Workers importing cloudflare:workers (direct and transitive DurableObject) without crashing Bun", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cf-alchemy-virtual-workers-"));
+    try {
+      const workersDir = join(dir, "src", "workers");
+      mkdirSync(workersDir, { recursive: true });
+      writeFileSync(
+        join(dir, "src", "hub.ts"),
+        [
+          'import { DurableObject } from "cloudflare:workers";',
+          "export class SkillSyncHub extends DurableObject {",
+          '  fetch(): Response { return new Response("hub"); }',
+          "}",
+        ].join("\n"),
+      );
+      writeFileSync(
+        join(workersDir, "sync-api.ts"),
+        ['export { SkillSyncHub } from "../hub";', 'export default { fetch() { return new Response("sync"); } };'].join("\n"),
+      );
+      writeFileSync(
+        join(workersDir, "direct-do.ts"),
+        [
+          'import { DurableObject } from "cloudflare:workers";',
+          "export class DirectObject extends DurableObject {}",
+          'export default { fetch() { return new Response("direct"); } };',
+        ].join("\n"),
+      );
+
+      const stack = defineCloudflareBackend("skill-sync-service", {
+        ...DEFAULT_CLOUDFLARE_BACKEND_OPTIONS,
+        maybeState: Option.some(Alchemy.inMemoryState()),
+        maybeRootDir: Option.some(dir),
+      });
+
+      const planned = await Effect.runPromise(
+        Alchemist.plan({
+          stack,
+          operation: "deploy",
+          stage: "test",
+          dev: true,
+        }).pipe(Effect.scoped, Effect.provide(Alchemist.layer())),
+      );
+
+      expect(planned.summary.create).toBe(2);
+      expect(planned.resources.map((resource) => resource.fqn).sort()).toEqual(["DirectDo", "SyncApi"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("registerDiscoveredWorkers mode: external registers Workers without evaluating modules in Bun", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cf-alchemy-external-mode-"));
+    try {
+      const workersDir = join(dir, "src", "workers");
+      mkdirSync(workersDir, { recursive: true });
+      writeFileSync(
+        join(workersDir, "edge.ts"),
+        'throw new Error("must not be evaluated at stack load time in external mode");\nexport default { fetch() { return new Response("edge"); } };\n',
+      );
+
+      const stack = defineCloudflareBackend("external-mode-backend", {
+        ...DEFAULT_CLOUDFLARE_BACKEND_OPTIONS,
+        maybeState: Option.some(Alchemy.inMemoryState()),
+        maybeRootDir: Option.some(dir),
+        mode: "external",
+      });
+
+      const planned = await Effect.runPromise(
+        Alchemist.plan({
+          stack,
+          operation: "deploy",
+          stage: "test",
+          dev: true,
+        }).pipe(Effect.scoped, Effect.provide(Alchemist.layer())),
+      );
+
+      expect(planned.summary.create).toBe(1);
+      expect(planned.resources.map((resource) => resource.fqn)).toEqual(["Edge"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("createCloudflareStack composes custom resources (D1) with registerDiscoveredWorkers without double-registering", async () => {
     const dir = mkdtempSync(join(tmpdir(), "cf-alchemy-compose-"));
     try {
@@ -97,9 +180,8 @@ describe("Alchemy Cloudflare stack boilerplate helpers", () => {
             env: { DB: db },
           });
           const remaining = yield* registerDiscoveredWorkers({
+            ...DEFAULT_REGISTER_WORKERS_OPTIONS,
             maybeRootDir: Option.some(dir),
-            maybeWorkersDir: Option.none(),
-            workerProps: {},
           });
           return {
             dbId: db.databaseId,
