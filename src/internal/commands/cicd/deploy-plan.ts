@@ -4,7 +4,7 @@ import { makePipelineCommand } from "../../common/command";
 import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME } from "../../common/constants";
 import { PackageJsonSchema, resolveCloudflareConfig } from "../../public/manifest";
 import { computeDeployPlan, computeLegacyDeployPlan } from "../../public/plans";
-import { loadWranglerConfig } from "../../public/wrangler";
+import { discoverAndValidateWorkers, validateStackEntrypoint } from "../../public/workers";
 
 export const deployPlan = makePipelineCommand(
   "deploy-plan",
@@ -14,7 +14,8 @@ export const deployPlan = makePipelineCommand(
     const rootDir = yield* osPlatform.getCurrentDirectory();
     const packageJson = yield* loadPackageJson(PackageJsonSchema);
     const cloudflare = resolveCloudflareConfig(packageJson);
-    const loaded = yield* loadWranglerConfig(rootDir, cloudflare.wranglerConfig);
+    yield* validateStackEntrypoint(rootDir, cloudflare.stackEntrypoint);
+    yield* discoverAndValidateWorkers(rootDir, cloudflare.workersDir);
 
     const maybeEnvironment = yield* Effect.sync(() =>
       pipe(
@@ -26,8 +27,8 @@ export const deployPlan = makePipelineCommand(
 
     if (Option.isSome(maybeEnvironment)) {
       const plan = yield* computeLegacyDeployPlan({
+        packageName: packageJson.name,
         cloudflare,
-        wrangler: loaded.config,
         context,
         environment: maybeEnvironment.value,
       });
@@ -39,10 +40,14 @@ export const deployPlan = makePipelineCommand(
       return;
     }
 
-    const plan = computeDeployPlan({ cloudflare, wrangler: loaded.config, context });
+    const plan = computeDeployPlan({
+      packageName: packageJson.name,
+      cloudflare,
+      context,
+    });
     if (plan.tasks.length === 0) {
       yield* Effect.log(
-        `Skipping Cloudflare deploy for "${loaded.config.name}": branch "${context.sourceBranch}" on event ${context.event.type} has no deploy targets`,
+        `Skipping Cloudflare deploy for "${packageJson.name}": branch "${context.sourceBranch}" on event ${context.event.type} has no deploy targets`,
       );
     } else {
       for (const task of plan.tasks) {
@@ -51,7 +56,9 @@ export const deployPlan = makePipelineCommand(
     }
 
     const encoded = yield* pipe(
-      Schema.encodeUnknownEffect(UnifiedDeployPlan, { onExcessProperty: "error" })(plan),
+      Schema.encodeUnknownEffect(UnifiedDeployPlan, {
+        onExcessProperty: "error",
+      })(plan),
       Effect.mapError((e) => `deploy-plan produced an invalid unified plan: ${e.message}`),
     );
     process.stdout.write(`${JSON.stringify(encoded)}\n`);

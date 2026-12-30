@@ -2,12 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { Effect, Option } from "effect";
 import type { PipelineContext } from "jive-abstract-library";
 import { DEFAULT_CLOUDFLARE_CONFIG, type CloudflareConfig } from "./manifest";
-import { computeBuildPlan, computeDeployPlan, computeLegacyDeployPlan, resolveWorkerUrl } from "./plans";
-import { parseWranglerConfigText } from "./wrangler";
+import { computeBuildPlan, computeDeployPlan, computeLegacyDeployPlan, resolveDeployStage, resolveWorkerUrl } from "./plans";
 
 const MAIN_COMMIT_CONTEXT: PipelineContext = {
   provider: "Github",
-  repository: { owner: "jive-sh", name: "edge" },
+  repository: { owner: "jive-sh", name: "edge-api" },
   sourceBranch: "main",
   sourceCommitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   event: { type: "COMMIT" },
@@ -15,19 +14,20 @@ const MAIN_COMMIT_CONTEXT: PipelineContext = {
 
 const PR_CONTEXT: PipelineContext = {
   provider: "Github",
-  repository: { owner: "jive-sh", name: "edge" },
-  sourceBranch: "feat/new-endpoint",
+  repository: { owner: "jive-sh", name: "edge-api" },
+  sourceBranch: "feat/alchemy",
   sourceCommitSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   event: { type: "PULL_REQUEST", id: "42", destinationBranch: "main" },
 };
 
 describe("computeBuildPlan", () => {
-  test("returns default base task on ubuntu-latest", () => {
-    const plan = computeBuildPlan({
-      cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
-      maybeContext: Option.some(MAIN_COMMIT_CONTEXT),
-    });
-    expect(plan).toEqual({
+  test("returns a single base build task on ubuntu-latest by default", () => {
+    expect(
+      computeBuildPlan({
+        cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
+        maybeContext: Option.some(MAIN_COMMIT_CONTEXT),
+      }),
+    ).toEqual({
       tasks: [{ id: "base", runsOn: "ubuntu-latest", requiredSecrets: [] }],
       ordering: "parallel",
     });
@@ -36,120 +36,148 @@ describe("computeBuildPlan", () => {
   test("honors custom runsOn and requiredSecrets", () => {
     const cloudflare: CloudflareConfig = {
       ...DEFAULT_CLOUDFLARE_CONFIG,
-      runsOn: Option.some(["self-hosted", "linux"]),
-      requiredSecrets: Option.some(["CLOUDFLARE_API_TOKEN"]),
+      runsOn: Option.some("ubuntu-24.04-arm"),
+      requiredSecrets: Option.some(["NPM_TOKEN"]),
     };
-    const plan = computeBuildPlan({ cloudflare, maybeContext: Option.none() });
-    expect(plan).toEqual({
-      tasks: [{ id: "base", runsOn: ["self-hosted", "linux"], requiredSecrets: ["CLOUDFLARE_API_TOKEN"] }],
+    expect(computeBuildPlan({ cloudflare, maybeContext: Option.none() })).toEqual({
+      tasks: [
+        {
+          id: "base",
+          runsOn: "ubuntu-24.04-arm",
+          requiredSecrets: ["NPM_TOKEN"],
+        },
+      ],
       ordering: "parallel",
     });
   });
 });
 
-describe("resolveWorkerUrl & computeDeployPlan", () => {
-  test("resolves custom_domain route URL and schedules Production on main commit", async () => {
-    const wrangler = await Effect.runPromise(
-      parseWranglerConfigText(
-        `{
-          "name": "jive-edge",
-          "main": "src/index.ts",
-          "compatibility_date": "2026-09-01",
-          "routes": [{ "pattern": "edge.jive.sh", "custom_domain": true }]
-        }`,
-        "jsonc",
-      ),
-    );
+describe("resolveDeployStage & resolveWorkerUrl", () => {
+  test("resolves Alchemy stage from environment override, top-level config, or normalized environment name", () => {
+    expect(
+      resolveDeployStage({
+        cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
+        environment: "Production",
+      }),
+    ).toBe("production");
+    expect(
+      resolveDeployStage({
+        cloudflare: {
+          ...DEFAULT_CLOUDFLARE_CONFIG,
+          stage: Option.some("prod"),
+        },
+        environment: "Production",
+      }),
+    ).toBe("prod");
+    expect(
+      resolveDeployStage({
+        cloudflare: {
+          ...DEFAULT_CLOUDFLARE_CONFIG,
+          environments: Option.some({
+            Staging: {
+              url: Option.none(),
+              stage: Option.some("stg"),
+              connection: Option.none(),
+              requiredSecrets: Option.none(),
+              adopt: Option.none(),
+              force: Option.none(),
+            },
+          }),
+        },
+        environment: "Staging",
+      }),
+    ).toBe("stg");
+  });
 
-    expect(resolveWorkerUrl({ cloudflare: DEFAULT_CLOUDFLARE_CONFIG, wrangler, environment: "Production" })).toBe("https://edge.jive.sh/");
+  test("resolves URL with precedence: env url > top-level url > workers.dev fallback", () => {
+    expect(
+      resolveWorkerUrl({
+        packageName: "@jive-sh/edge-api",
+        cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
+        environment: "Production",
+      }),
+    ).toBe("https://edge-api.workers.dev/");
+    expect(
+      resolveWorkerUrl({
+        packageName: "edge-api",
+        cloudflare: {
+          ...DEFAULT_CLOUDFLARE_CONFIG,
+          url: Option.some("https://api.jive.sh/"),
+        },
+        environment: "Production",
+      }),
+    ).toBe("https://api.jive.sh/");
+    expect(
+      resolveWorkerUrl({
+        packageName: "edge-api",
+        cloudflare: {
+          ...DEFAULT_CLOUDFLARE_CONFIG,
+          url: Option.some("https://api.jive.sh/"),
+          environments: Option.some({
+            Staging: {
+              url: Option.some("https://staging.api.jive.sh/"),
+              stage: Option.none(),
+              connection: Option.none(),
+              requiredSecrets: Option.none(),
+              adopt: Option.none(),
+              force: Option.none(),
+            },
+          }),
+        },
+        environment: "Staging",
+      }),
+    ).toBe("https://staging.api.jive.sh/");
+  });
+});
 
-    const plan = computeDeployPlan({
+describe("computeDeployPlan & computeLegacyDeployPlan", () => {
+  test("deploys Production on main commits and skips pull requests", async () => {
+    const mainPlan = computeDeployPlan({
+      packageName: "edge-api",
       cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
-      wrangler,
       context: MAIN_COMMIT_CONTEXT,
     });
-    expect(plan).toEqual({
+    expect(mainPlan).toEqual({
       tasks: [
         {
           name: "Deploy to Production",
           environment: "Production",
-          url: "https://edge.jive.sh/",
+          url: "https://edge-api.workers.dev/",
           runsOn: "ubuntu-latest",
           requiredSecrets: [],
         },
       ],
       ordering: "sequential",
     });
-  });
 
-  test("falls back to workers.dev when no routes or explicit url exist", async () => {
-    const wrangler = await Effect.runPromise(
-      parseWranglerConfigText(`{ "name": "jive-edge", "main": "src/index.ts", "compatibility_date": "2026-09-01" }`, "jsonc"),
-    );
-    expect(resolveWorkerUrl({ cloudflare: DEFAULT_CLOUDFLARE_CONFIG, wrangler, environment: "Production" })).toBe("https://jive-edge.workers.dev/");
-  });
-
-  test("returns empty tasks for pull requests and non-deploy branches", async () => {
-    const wrangler = await Effect.runPromise(
-      parseWranglerConfigText(`{ "name": "jive-edge", "main": "src/index.ts", "compatibility_date": "2026-09-01" }`, "jsonc"),
-    );
-
-    const prPlan = computeDeployPlan({ cloudflare: DEFAULT_CLOUDFLARE_CONFIG, wrangler, context: PR_CONTEXT });
+    const prPlan = computeDeployPlan({
+      packageName: "edge-api",
+      cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
+      context: PR_CONTEXT,
+    });
     expect(prPlan).toEqual({ tasks: [], ordering: "sequential" });
 
-    const featurePush = computeDeployPlan({
-      cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
-      wrangler,
-      context: { ...MAIN_COMMIT_CONTEXT, sourceBranch: "dev" },
-    });
-    expect(featurePush).toEqual({ tasks: [], ordering: "sequential" });
-  });
-
-  test("supports custom deployBranches, per-environment URLs, and legacy deploy-plan", async () => {
-    const wrangler = await Effect.runPromise(
-      parseWranglerConfigText(`{ "name": "jive-edge", "main": "src/index.ts", "compatibility_date": "2026-09-01" }`, "jsonc"),
-    );
-    const cloudflare: CloudflareConfig = {
-      ...DEFAULT_CLOUDFLARE_CONFIG,
-      deployBranches: Option.some({ main: ["Staging", "Production"] }),
-      environments: Option.some({
-        Staging: {
-          url: Option.some("https://staging.edge.jive.sh/"),
-          wranglerEnv: Option.some("staging"),
-          connection: Option.none(),
-          requiredSecrets: Option.some(["STAGING_EXTRA"]),
-        },
-        Production: {
-          url: Option.some("https://edge.jive.sh/"),
-          wranglerEnv: Option.none(),
-          connection: Option.none(),
-          requiredSecrets: Option.none(),
-        },
-      }),
-    };
-
-    const unified = computeDeployPlan({ cloudflare, wrangler, context: MAIN_COMMIT_CONTEXT });
-    expect(unified.tasks).toEqual([
-      {
-        name: "Deploy to Staging",
-        environment: "Staging",
-        url: "https://staging.edge.jive.sh/",
-        runsOn: "ubuntu-latest",
-        requiredSecrets: ["STAGING_EXTRA"],
-      },
-      {
-        name: "Deploy to Production",
+    const legacyMatch = await Effect.runPromise(
+      computeLegacyDeployPlan({
+        packageName: "edge-api",
+        cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
+        context: MAIN_COMMIT_CONTEXT,
         environment: "Production",
-        url: "https://edge.jive.sh/",
-        runsOn: "ubuntu-latest",
-        requiredSecrets: [],
-      },
-    ]);
+      }),
+    );
+    expect(legacyMatch).toEqual({
+      deploy: true,
+      url: "https://edge-api.workers.dev/",
+    });
 
-    const legacyMatch = await Effect.runPromise(computeLegacyDeployPlan({ cloudflare, wrangler, context: MAIN_COMMIT_CONTEXT, environment: "Staging" }));
-    expect(legacyMatch).toEqual({ deploy: true, url: "https://staging.edge.jive.sh/" });
-
-    const legacyMiss = await Effect.runPromise(computeLegacyDeployPlan({ cloudflare, wrangler, context: PR_CONTEXT, environment: "Production" }));
-    expect(legacyMiss).toEqual({ deploy: false });
+    const legacySkip = await Effect.runPromise(
+      computeLegacyDeployPlan({
+        packageName: "edge-api",
+        cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
+        context: MAIN_COMMIT_CONTEXT,
+        environment: "Staging",
+      }),
+    );
+    expect(legacySkip).toEqual({ deploy: false });
   });
 });

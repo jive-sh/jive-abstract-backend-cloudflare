@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { Option, Record, Schema } from "effect";
+import { Formatter, Option, Record, Schema } from "effect";
 import { BuildPlan, DeployPlan, UnifiedDeployPlan, currentEnvironment, type PipelineContext } from "jive-abstract-library";
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import rootPackageJson from "../../../../package.json";
+import { BUILD_MANIFEST_FILE } from "../../public/operations";
 
+const REPO_ROOT = resolve(import.meta.dir, "../../../..");
 const CLI_ENTRYPOINT = resolve(import.meta.dir, "../../../entrypoints/jive-backend-cloudflare.ts");
 const TEMPLATE_DIR = resolve(import.meta.dir, "../../../template");
 
@@ -31,7 +34,12 @@ function runCli(args: ReadonlyArray<string>, cwd: string, extraEnv: Readonly<Rec
     JIVE_CI_TELEMETRY_DISABLED: "1",
     ...extraEnv,
   };
-  const proc = Bun.spawnSync(["bun", CLI_ENTRYPOINT, ...args], { cwd, env, stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawnSync(["bun", CLI_ENTRYPOINT, ...args], {
+    cwd,
+    env,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   return {
     exitCode: Option.getOrElse(Option.fromNullOr(proc.exitCode), () => -1),
     stdout: new TextDecoder().decode(proc.stdout),
@@ -84,13 +92,16 @@ describe("jive-backend-cloudflare CLI CI/CD hooks", () => {
       });
       expect(legacyRes.exitCode).toBe(0);
       const legacyPlan = Schema.decodeUnknownSync(DeployPlan)(JSON.parse(legacyRes.stdout));
-      expect(legacyPlan).toEqual({ deploy: true, url: "https://example-cloudflare-worker.workers.dev/" });
+      expect(legacyPlan).toEqual({
+        deploy: true,
+        url: "https://example-cloudflare-worker.workers.dev/",
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 
-  test("cicd upload-artifacts validates presence of dist/ bundle", () => {
+  test("cicd upload-artifacts validates presence of dist/alchemy-build.json manifest", () => {
     const dir = mkdtempSync(join(tmpdir(), "cf-cli-test-"));
     try {
       cpSync(TEMPLATE_DIR, dir, { recursive: true });
@@ -102,7 +113,24 @@ describe("jive-backend-cloudflare CLI CI/CD hooks", () => {
       expect(missingRes.stderr).toContain("is missing");
 
       mkdirSync(join(dir, "dist"), { recursive: true });
-      writeFileSync(join(dir, "dist", "index.js"), "export default { fetch() { return new Response('ok'); } };\n");
+      writeFileSync(
+        join(dir, "dist", BUILD_MANIFEST_FILE),
+        JSON.stringify({
+          schemaVersion: 1,
+          packageName: "example-cloudflare-worker",
+          stackEntrypoint: "alchemy.run.ts",
+          stage: "ci",
+          mode: "offline-plan",
+          workers: [
+            {
+              name: "api",
+              logicalId: "Api",
+              relativePath: "src/workers/api.ts",
+              exportKind: "default",
+            },
+          ],
+        }),
+      );
 
       const okRes = runCli(["cicd", "upload-artifacts"], dir, {
         JIVE_PIPELINE_CONTEXT: JSON.stringify(MAIN_CONTEXT),
@@ -112,4 +140,52 @@ describe("jive-backend-cloudflare CLI CI/CD hooks", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("cicd build runs offline Alchemy verification on the starter template and writes dist/alchemy-build.json", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cf-cli-build-test-"));
+    try {
+      cpSync(TEMPLATE_DIR, dir, { recursive: true });
+      const nodeModulesDir = join(dir, "node_modules");
+      mkdirSync(nodeModulesDir, { recursive: true });
+      const repoNodeModules = join(REPO_ROOT, "node_modules");
+      for (const entry of readdirSync(repoNodeModules)) {
+        if (entry === rootPackageJson.name) continue;
+        symlinkSync(join(repoNodeModules, entry), join(nodeModulesDir, entry));
+      }
+      const selfPkgDir = join(nodeModulesDir, rootPackageJson.name);
+      mkdirSync(selfPkgDir, { recursive: true });
+      writeFileSync(
+        join(selfPkgDir, "package.json"),
+        `${Formatter.formatJson(
+          {
+            name: rootPackageJson.name,
+            version: rootPackageJson.version,
+            type: "module",
+            types: "./src/index.ts",
+            exports: {
+              ".": { types: "./src/index.ts", import: "./src/index.ts" },
+              "./tsconfig.json": "./tsconfig.json",
+            },
+          },
+          { space: 2 },
+        )}\n`,
+      );
+      symlinkSync(join(REPO_ROOT, "src"), join(selfPkgDir, "src"));
+      symlinkSync(join(REPO_ROOT, "tsconfig.json"), join(selfPkgDir, "tsconfig.json"));
+
+      const cleanEnv = Record.remove(Record.remove(currentEnvironment(), "CLOUDFLARE_API_TOKEN"), "CLOUDFLARE_ACCOUNT_ID");
+      const proc = Bun.spawnSync(["bun", CLI_ENTRYPOINT, "cicd", "build"], {
+        cwd: dir,
+        env: { ...cleanEnv, JIVE_CI_TELEMETRY_DISABLED: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const exitCode = Option.getOrElse(Option.fromNullOr(proc.exitCode), () => -1);
+      const output = `${new TextDecoder().decode(proc.stdout)}\n${new TextDecoder().decode(proc.stderr)}`.trim();
+      expect(exitCode, output).toBe(0);
+      expect(existsSync(join(dir, "dist", BUILD_MANIFEST_FILE))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

@@ -1,6 +1,7 @@
 import { Array as Arr, Effect, Option, Record } from "effect";
 import type { BuildPlan, DeployPlan, PipelineContext, RunsOn, UnifiedDeployPlan } from "jive-abstract-library";
 import {
+  ALCHEMY_STAGE_PATTERN,
   DEFAULT_DEPLOY_BRANCH,
   DEFAULT_DEPLOY_ENVIRONMENT,
   DEFAULT_DEPLOY_VERB,
@@ -8,7 +9,6 @@ import {
   type CloudflareConfig,
   type CloudflareEnvironmentConfig,
 } from "./manifest";
-import type { Route, WranglerConfig } from "./wrangler";
 
 const BASE_BUILD_TARGET = "base";
 
@@ -20,12 +20,12 @@ export interface ComputeBuildPlanInput {
 
 /** Inputs to `computeDeployPlan` and `computeLegacyDeployPlan`. */
 export interface ComputeDeployPlanInput {
+  readonly packageName: string;
   readonly cloudflare: CloudflareConfig;
-  readonly wrangler: WranglerConfig;
   readonly context: PipelineContext;
 }
 
-/** Computes the plan-driven `BuildPlan` for a Cloudflare Worker package. */
+/** Computes the plan-driven `BuildPlan` for an Alchemy Cloudflare backend package. */
 export function computeBuildPlan(input: ComputeBuildPlanInput): BuildPlan {
   if (Option.isSome(input.maybeContext)) {
     const eventType = input.maybeContext.value.event.type;
@@ -47,64 +47,53 @@ export function computeBuildPlan(input: ComputeBuildPlanInput): BuildPlan {
   };
 }
 
-function normalizeRouteToUrl(route: Route): Option.Option<string> {
-  const rawPattern = typeof route === "string" ? route : route.pattern;
-  const trimmed = rawPattern.trim();
-  if (trimmed.length === 0) return Option.none();
-  const withoutWildcard = trimmed.replace(/\/\*+$/, "").replace(/^\*\./, "");
-  const candidate = /^https?:\/\//i.test(withoutWildcard) ? withoutWildcard : `https://${withoutWildcard}`;
-  if (!URL.canParse(candidate)) return Option.none();
-  const parsed = new URL(candidate);
-  return Option.some(parsed.pathname === "/" ? parsed.toString() : `${parsed.origin}${parsed.pathname}`);
-}
-
 function findEnvironmentConfig(cloudflare: CloudflareConfig, environment: string): Option.Option<CloudflareEnvironmentConfig> {
   return Option.flatMap(cloudflare.environments, (envs) => Record.get(envs, environment));
 }
 
+function sanitizePackageSlug(packageName: string): string {
+  const withoutScope = packageName.replace(/^@[^/]+\//, "");
+  const slug = withoutScope
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return slug.length > 0 ? slug : "cloudflare-backend";
+}
+
 /**
- * Resolves the public HTTPS URL for a Worker deployment in `environment`, checking:
+ * Resolves the Alchemy `--stage` value for a deployment environment, checking:
+ * 1. `jive.cloudflare.environments[environment].stage`
+ * 2. `jive.cloudflare.stage`
+ * 3. Normalized environment name (e.g. `"Production"` -> `"production"`, `"Staging"` -> `"staging"`).
+ */
+export function resolveDeployStage(input: { readonly cloudflare: CloudflareConfig; readonly environment: string }): string {
+  const maybeEnvConfig = findEnvironmentConfig(input.cloudflare, input.environment);
+  const maybeEnvStage = Option.flatMap(maybeEnvConfig, (cfg) => cfg.stage);
+  if (Option.isSome(maybeEnvStage)) return maybeEnvStage.value;
+  if (Option.isSome(input.cloudflare.stage)) return input.cloudflare.stage.value;
+
+  const normalized = input.environment
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^[-_]+|[-_]+$/g, "");
+  return normalized.length > 0 && ALCHEMY_STAGE_PATTERN.test(normalized) ? normalized : "production";
+}
+
+/**
+ * Resolves the public HTTPS URL for a Cloudflare backend deployment in `environment`, checking:
  * 1. `jive.cloudflare.environments[environment].url`
  * 2. `jive.cloudflare.url`
- * 3. Wrangler `env.<wranglerEnv>.routes` / `routes` / `route`
- * 4. Fallback `https://<worker-name>.workers.dev/`
+ * 3. Fallback `https://<package-slug>.workers.dev/`
  */
-export function resolveWorkerUrl(input: { readonly cloudflare: CloudflareConfig; readonly wrangler: WranglerConfig; readonly environment: string }): string {
+export function resolveWorkerUrl(input: { readonly packageName: string; readonly cloudflare: CloudflareConfig; readonly environment: string }): string {
   const maybeEnvConfig = findEnvironmentConfig(input.cloudflare, input.environment);
   const maybeExplicitEnvUrl = Option.flatMap(maybeEnvConfig, (cfg) => cfg.url);
   if (Option.isSome(maybeExplicitEnvUrl)) return maybeExplicitEnvUrl.value;
 
   if (Option.isSome(input.cloudflare.url)) return input.cloudflare.url.value;
 
-  const maybeWranglerEnvName = Option.flatMap(maybeEnvConfig, (cfg) => cfg.wranglerEnv);
-  const maybeWranglerEnvBlock = Option.flatMap(maybeWranglerEnvName, (envName) => Option.flatMap(input.wrangler.env, (envs) => Record.get(envs, envName)));
-
-  const routes: Array<Route> = [];
-  if (Option.isSome(maybeWranglerEnvBlock)) {
-    if (Option.isSome(maybeWranglerEnvBlock.value.routes)) {
-      routes.push(...maybeWranglerEnvBlock.value.routes.value);
-    }
-    if (Option.isSome(maybeWranglerEnvBlock.value.route)) {
-      routes.push(maybeWranglerEnvBlock.value.route.value);
-    }
-  }
-  if (Option.isSome(input.wrangler.routes)) {
-    routes.push(...input.wrangler.routes.value);
-  }
-  if (Option.isSome(input.wrangler.route)) {
-    routes.push(input.wrangler.route.value);
-  }
-
-  for (const route of routes) {
-    const maybeUrl = normalizeRouteToUrl(route);
-    if (Option.isSome(maybeUrl)) return maybeUrl.value;
-  }
-
-  const workerName = Option.getOrElse(
-    Option.flatMap(maybeWranglerEnvBlock, (block) => block.name),
-    () => input.wrangler.name,
-  );
-  return `https://${workerName}.workers.dev/`;
+  return `https://${sanitizePackageSlug(input.packageName)}.workers.dev/`;
 }
 
 function selectDeployEnvironments(cloudflare: CloudflareConfig, context: PipelineContext): ReadonlyArray<string> {
@@ -117,7 +106,7 @@ function selectDeployEnvironments(cloudflare: CloudflareConfig, context: Pipelin
   return Option.getOrElse(Record.get(branches, context.sourceBranch), (): ReadonlyArray<string> => []);
 }
 
-/** Computes the unified `UnifiedDeployPlan` for a Cloudflare Worker package. */
+/** Computes the unified `UnifiedDeployPlan` for an Alchemy Cloudflare backend package. */
 export function computeDeployPlan(input: ComputeDeployPlanInput): UnifiedDeployPlan {
   const environments = selectDeployEnvironments(input.cloudflare, input.context);
   if (environments.length === 0) {
@@ -138,7 +127,11 @@ export function computeDeployPlan(input: ComputeDeployPlanInput): UnifiedDeployP
     return {
       name: `${verb} ${environment}`,
       environment,
-      url: resolveWorkerUrl({ cloudflare: input.cloudflare, wrangler: input.wrangler, environment }),
+      url: resolveWorkerUrl({
+        packageName: input.packageName,
+        cloudflare: input.cloudflare,
+        environment,
+      }),
       runsOn,
       requiredSecrets: [...requiredSecrets],
     };
@@ -157,8 +150,8 @@ export function computeLegacyDeployPlan(input: ComputeDeployPlanInput & { readon
     return Effect.succeed({ deploy: false } as const);
   }
   const url = resolveWorkerUrl({
+    packageName: input.packageName,
     cloudflare: input.cloudflare,
-    wrangler: input.wrangler,
     environment: input.environment,
   });
   return Effect.succeed({ deploy: true, url } as const);

@@ -1,1 +1,16 @@
-{ "extends": "jive-abstract-library/tsconfig.json" }
+{
+  "extends": "jive-abstract-library/tsconfig.json",
+  "include": [
+    "${configDir}/alchemy.run.ts",
+    "${configDir}/src/**/*.ts",
+    "${configDir}/src/**/*.tsx",
+    "${configDir}/src/**/*.mts",
+    "${configDir}/src/**/*.cts",
+    "${configDir}/test/**/*.ts"
+  ],
+  "exclude": [
+    "${configDir}/dist",
+    "${configDir}/node_modules",
+    "${configDir}/src/template"
+  ]
+}

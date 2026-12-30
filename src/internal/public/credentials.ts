@@ -3,6 +3,7 @@ import { Effect, Option, Record, Schema, pipe } from "effect";
 export const DEFAULT_JIVE_DIRECTORY_URL = "https://api.jive.sh";
 export const CLOUDFLARE_API_TOKEN_ENV = "CLOUDFLARE_API_TOKEN";
 export const CLOUDFLARE_ACCOUNT_ID_ENV = "CLOUDFLARE_ACCOUNT_ID";
+export const ALCHEMY_STAGE_ENV = "ALCHEMY_STAGE";
 export const JIVE_CLOUDFLARE_CONNECTION_ENV = "JIVE_CLOUDFLARE_CONNECTION";
 export const JIVE_DIRECTORY_URL_ENV = "JIVE_DIRECTORY_URL";
 export const ACTIONS_ID_TOKEN_REQUEST_URL_ENV = "ACTIONS_ID_TOKEN_REQUEST_URL";
@@ -12,7 +13,7 @@ const CONNECTION_PATTERN = /^cloudflare:[a-z0-9]+$/;
 const ACCOUNT_ID_PATTERN = /^[a-f0-9]{32}$/;
 const API_TOKEN_PATTERN = /^[\w-]+$/;
 
-/** Credentials required by Wrangler to apply D1 migrations and deploy a Worker. */
+/** Credentials required by Alchemy (`@alchemy.run/cloudflare`) to deploy a Cloudflare stack. */
 export interface CloudflareCredentials {
   readonly accountId: string;
   readonly apiToken: string;
@@ -26,22 +27,10 @@ export type HttpFetch = (input: string | URL, init: RequestInit) => Promise<Resp
 /** Inputs to `issueJiveCloudflareCredentials` and `resolveCloudflareCredentials`. */
 export interface IssueCredentialsInput {
   readonly organization: string;
-  readonly workerName: string;
+  readonly stackName: string;
   readonly maybeConnection: Option.Option<string>;
   readonly environment: Readonly<Record<string, string>>;
   readonly fetchFn: HttpFetch;
-  readonly now: () => number;
-}
-
-/** Inputs to `waitForD1Access`. */
-export interface WaitForD1AccessInput {
-  readonly accountId: string;
-  readonly apiToken: string;
-  readonly databaseId: string;
-  readonly timeoutMs: number;
-  readonly intervalMs: number;
-  readonly fetchFn: HttpFetch;
-  readonly sleep: (ms: number) => Promise<void>;
   readonly now: () => number;
 }
 
@@ -74,6 +63,11 @@ function nonEmptyEnv(env: Readonly<Record<string, string>>, key: string): Option
     Option.map((value) => value.trim()),
     Option.filter((value) => value.length > 0),
   );
+}
+
+/** True when both `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` are set and non-empty. */
+export function hasEnvironmentCloudflareCredentials(env: Readonly<Record<string, string>>): boolean {
+  return Option.isSome(nonEmptyEnv(env, CLOUDFLARE_API_TOKEN_ENV)) && Option.isSome(nonEmptyEnv(env, CLOUDFLARE_ACCOUNT_ID_ENV));
 }
 
 function requestJson(input: {
@@ -181,7 +175,7 @@ export function issueJiveCloudflareCredentials(input: IssueCredentialsInput): Ef
         connection: maybeConnection.value,
         grant: {
           resourceType: "deployment",
-          instance: input.workerName,
+          instance: input.stackName,
           permission: "deploy",
         },
       }),
@@ -191,16 +185,16 @@ export function issueJiveCloudflareCredentials(input: IssueCredentialsInput): Ef
     const maybeRefusal = Schema.decodeUnknownOption(IssueRefusalSchema)(issueRaw);
     if (Option.isSome(maybeRefusal)) {
       const sanitizedReason = maybeRefusal.value.reason.replace(/[\r\n]/g, " ");
-      return yield* Effect.fail(`Jive deployment ${maybeRefusal.value.status} for ${input.workerName}. ${sanitizedReason}`);
+      return yield* Effect.fail(`Jive deployment ${maybeRefusal.value.status} for ${input.stackName}. ${sanitizedReason}`);
     }
 
     const issued = yield* pipe(
       Schema.decodeUnknownEffect(IssuedCredentialsSchema)(issueRaw),
-      Effect.mapError(() => `Jive did not issue a valid deployment credential for ${input.workerName}.`),
+      Effect.mapError(() => `Jive did not issue a valid deployment credential for ${input.stackName}.`),
     );
 
     if (issued.expiresAt <= input.now()) {
-      return yield* Effect.fail(`Jive issued an already-expired deployment credential for ${input.workerName}.`);
+      return yield* Effect.fail(`Jive issued an already-expired deployment credential for ${input.stackName}.`);
     }
 
     return {
@@ -213,7 +207,7 @@ export function issueJiveCloudflareCredentials(input: IssueCredentialsInput): Ef
 }
 
 /**
- * Resolves Cloudflare credentials for deployment:
+ * Resolves Cloudflare credentials for Alchemy deployment:
  * 1. Uses `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` directly when both are set in the environment.
  * 2. Otherwise issues short-lived credentials through Jive OIDC (`issueJiveCloudflareCredentials`).
  */
@@ -242,56 +236,21 @@ export function resolveCloudflareCredentials(input: IssueCredentialsInput): Effe
 }
 
 /**
- * Polls Cloudflare D1 until a freshly issued API token is accepted for `SELECT 1`.
- * Freshly created Cloudflare account tokens can return HTTP 403 / Auth error 10000 for several seconds
- * before propagating to D1.
+ * Builds a clean child environment for `alchemy deploy`:
+ * - Strips GitHub Actions OIDC request variables so the Alchemy process never sees ambient OIDC tokens.
+ * - Injects `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `CI="true"`, and `ALCHEMY_STAGE`.
  */
-export function waitForD1Access(input: WaitForD1AccessInput): Effect.Effect<void, string> {
-  return Effect.gen(function* () {
-    const url = `https://api.cloudflare.com/client/v4/accounts/${input.accountId}/d1/database/${input.databaseId}/query`;
-    const deadline = input.now() + input.timeoutMs;
-
-    for (;;) {
-      const maybeRefusal = yield* Effect.tryPromise({
-        try: async () => {
-          const response = await input.fetchFn(url, {
-            method: "POST",
-            redirect: "error",
-            signal: AbortSignal.timeout(10_000),
-            headers: {
-              Authorization: `Bearer ${input.apiToken}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({ sql: "SELECT 1" }),
-          });
-          return response.ok ? Option.none<string>() : Option.some(`HTTP ${response.status}`);
-        },
-        catch: (cause) => (cause instanceof Error ? cause.message : String(cause)),
-      }).pipe(Effect.catch((message) => Effect.succeed(Option.some(message))));
-
-      if (Option.isNone(maybeRefusal)) return;
-
-      if (input.now() + input.intervalMs > deadline) {
-        return yield* Effect.fail(
-          `The deploy token never became usable for D1: Cloudflare still refused it after ${input.timeoutMs / 1000}s (${maybeRefusal.value}).`,
-        );
-      }
-
-      yield* Effect.log(`Cloudflare does not accept the new deploy token for D1 yet (${maybeRefusal.value}); retrying in ${input.intervalMs / 1000}s.`);
-      yield* Effect.promise(() => input.sleep(input.intervalMs));
-    }
-  });
-}
-
-/** Builds a clean child environment for Wrangler with Cloudflare credentials injected and GitHub OIDC tokens removed. */
-export function buildWranglerDeployEnv(
+export function buildAlchemyDeployEnv(
   baseEnvironment: Readonly<Record<string, string>>,
   credentials: CloudflareCredentials,
+  stage: string,
 ): Readonly<Record<string, string>> {
   const withoutOidcToken = Record.remove(baseEnvironment, ACTIONS_ID_TOKEN_REQUEST_TOKEN_ENV);
   const withoutOidcUrl = Record.remove(withoutOidcToken, ACTIONS_ID_TOKEN_REQUEST_URL_ENV);
   return {
     ...withoutOidcUrl,
+    CI: "true",
+    [ALCHEMY_STAGE_ENV]: stage,
     [CLOUDFLARE_ACCOUNT_ID_ENV]: credentials.accountId,
     [CLOUDFLARE_API_TOKEN_ENV]: credentials.apiToken,
   };

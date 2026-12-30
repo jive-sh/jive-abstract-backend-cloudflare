@@ -5,7 +5,7 @@ import { computeBuildPlan } from "../../public/plans";
 
 export const buildPlan = makeBuildPlanCommand(
   "build-plan",
-  "validate package.json and print this Cloudflare Worker package's CI/CD build plan as JSON",
+  "validate package.json and print this Alchemy Cloudflare backend package's CI/CD build plan as JSON",
   function* (maybeContext) {
     const packageJson = yield* loadPackageJson(PackageJsonSchema);
     const cloudflare = resolveCloudflareConfig(packageJson);

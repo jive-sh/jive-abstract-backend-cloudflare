@@ -1,10 +1,25 @@
 # example-cloudflare-worker
 
-A Cloudflare Worker + D1 service built, audited, and deployed with [`jive-abstract-backend-cloudflare`](https://github.com/jive-sh/jive-abstract-backend-cloudflare).
+An Effect-native Cloudflare backend powered by [Alchemy](https://alchemy.run) and [`jive-abstract-backend-cloudflare`](https://github.com/jive-sh/jive-abstract-backend-cloudflare).
 
-## Scripts
+## Structure
 
-- `bun run dev` — Run the Worker locally with `wrangler dev --local`
-- `bun run jive:cicd:build` — Validate `wrangler.jsonc` and dry-run build the Worker bundle into `dist/`
-- `bun run jive:cicd:audit` — Type-check, test, lint, format-check, and audit `wrangler.jsonc`
-- `bun run jive:cicd:deploy` — Apply D1 migrations and deploy with `wrangler deploy`
+- [`alchemy.run.ts`](alchemy.run.ts): Alchemy stack definition using `defineCloudflareBackend("example-cloudflare-worker")`.
+- [`src/workers/api.ts`](src/workers/api.ts): Effect-native Cloudflare Worker discovered automatically from `src/workers/*.ts`.
+- [`test/api.test.ts`](test/api.test.ts): Unit tests for the `api` Worker handler.
+
+## Development
+
+```bash
+bun install
+bun run dev
+bun test
+```
+
+## Jive CI/CD
+
+All six Jive CI/CD hooks (`build-plan`, `build`, `audit`, `deploy-plan`, `upload-artifacts`, `deploy`) run through `jive-backend-cloudflare`:
+
+- `bun run jive:cicd:build` validates `alchemy.run.ts` + `src/workers/*.ts` and runs Alchemy verification/plan.
+- `bun run jive:cicd:audit` runs type-checking, tests, linting, formatting, Renovate validation, Worker checks, and plaintext secret auditing.
+- `bun run jive:cicd:deploy` resolves Cloudflare credentials via Jive OIDC (or `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID`) and runs `alchemy deploy`.

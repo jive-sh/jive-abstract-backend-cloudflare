@@ -1,13 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { BunFileSystem } from "@effect/platform-bun";
 import { Effect, Layer, Option, Record } from "effect";
-import { OSPlatform, type OSPlatformImpl, type IOSPlatform, type PipelineContext, type ProcessResult, type SpawnProcessInput } from "jive-abstract-library";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { OSPlatform, type IOSPlatform, type OSPlatformImpl, type PipelineContext, type ProcessResult, type SpawnProcessInput } from "jive-abstract-library";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { JIVE_ALCHEMY_OFFLINE_STATE_ENV } from "../../alchemy";
 import type { HttpFetch } from "./credentials";
 import { DEFAULT_CLOUDFLARE_CONFIG, type CloudflareConfig } from "./manifest";
-import { auditWranglerConfig, buildWorker, deployWorker, verifyDistArtifacts } from "./operations";
+import { BUILD_MANIFEST_FILE, auditBackend, buildBackend, deployBackend, verifyBuildArtifacts } from "./operations";
 
 const VALID_ACCOUNT_ID = "abcdef0123456789abcdef0123456789";
 
@@ -22,7 +23,10 @@ const PIPELINE_CONTEXT: PipelineContext = {
 function makeFakeOSPlatform(
   cwd: string,
   onSpawn: (input: SpawnProcessInput) => ProcessResult,
-): { readonly layer: Layer.Layer<Layer.Success<typeof OSPlatformImpl.Layer>>; readonly calls: ReadonlyArray<SpawnProcessInput> } {
+): {
+  readonly layer: Layer.Layer<Layer.Success<typeof OSPlatformImpl.Layer>>;
+  readonly calls: ReadonlyArray<SpawnProcessInput>;
+} {
   const calls: Array<SpawnProcessInput> = [];
   const impl: IOSPlatform = {
     *spawnProcess(input) {
@@ -69,32 +73,14 @@ function makeFakeOSPlatform(
   };
 }
 
-function makeFixtureWorkerDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "cf-ops-test-"));
+function makeFixtureBackendDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "cf-alchemy-ops-"));
+  mkdirSync(join(dir, "src", "workers"), { recursive: true });
   writeFileSync(
-    join(dir, "wrangler.jsonc"),
-    `{
-      "name": "jive-edge",
-      "main": "src/index.ts",
-      "compatibility_date": "2026-09-01",
-      "vars": {
-        "SERVICE": "jive-edge"
-      },
-      "d1_databases": [
-        {
-          "binding": "DB",
-          "database_name": "jive-edge-db",
-          "database_id": "11111111-2222-3333-4444-555555555555",
-          "migrations_dir": "migrations"
-        }
-      ],
-      "routes": [
-        { "pattern": "edge.jive.sh", "custom_domain": true }
-      ]
-    }\n`,
+    join(dir, "alchemy.run.ts"),
+    'import { defineCloudflareBackend } from "jive-abstract-backend-cloudflare";\nexport default defineCloudflareBackend("jive-edge");\n',
   );
-  mkdirSync(join(dir, "migrations"), { recursive: true });
-  writeFileSync(join(dir, "migrations", "0001_initial.sql"), "CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);\n");
+  writeFileSync(join(dir, "src", "workers", "api.ts"), 'export default { fetch() { return new Response("ok"); } };\n');
   return dir;
 }
 
@@ -102,118 +88,216 @@ const unusedFetch: HttpFetch = async () => {
   throw new Error("live fetch must never run in unit tests");
 };
 
-describe("buildWorker (cicd build)", () => {
-  test("validates wrangler.jsonc and invokes wrangler deploy --dry-run --outdir dist", async () => {
-    const dir = makeFixtureWorkerDir();
+describe("auditBackend (cicd audit)", () => {
+  test("passes valid alchemy.run.ts and src/workers/*.ts with no plaintext secrets", async () => {
+    const dir = makeFixtureBackendDir();
     try {
-      const fakeOs = makeFakeOSPlatform(dir, () => ({ exitCode: 0, stdout: "Total Upload: 12 KiB", stderr: "" }));
+      const audited = await Effect.runPromise(auditBackend(dir, DEFAULT_CLOUDFLARE_CONFIG).pipe(Effect.provide(BunFileSystem.layer)));
+      expect(audited.stackEntrypoint.relativePath).toBe("alchemy.run.ts");
+      expect(audited.workers.map((worker) => worker.name)).toEqual(["api"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("fails when alchemy.run.ts or a worker contains hardcoded plaintext secrets", async () => {
+    const dir = makeFixtureBackendDir();
+    try {
+      writeFileSync(
+        join(dir, "src", "workers", "api.ts"),
+        'const JWT_SECRET = "hardcoded-secret-value-1234";\nexport default { fetch() { return new Response(JWT_SECRET); } };\n',
+      );
+      const err = await Effect.runPromise(Effect.flip(auditBackend(dir, DEFAULT_CLOUDFLARE_CONFIG).pipe(Effect.provide(BunFileSystem.layer))));
+      expect(err).toContain("Plaintext secret(s) detected");
+      expect(err).toContain("JWT_SECRET");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("buildBackend (cicd build)", () => {
+  test("runs offline Alchemy verification when Cloudflare credentials are absent and emits dist/alchemy-build.json", async () => {
+    const dir = makeFixtureBackendDir();
+    try {
+      const fakeOs = makeFakeOSPlatform(dir, () => ({
+        exitCode: 0,
+        stdout: '{"stackName":"jive-edge"}',
+        stderr: "",
+      }));
       const layer = Layer.mergeAll(BunFileSystem.layer, fakeOs.layer);
 
-      const result = await Effect.runPromise(buildWorker({ rootDir: dir, cloudflare: DEFAULT_CLOUDFLARE_CONFIG }).pipe(Effect.provide(layer)));
+      const result = await Effect.runPromise(
+        buildBackend({
+          rootDir: dir,
+          packageName: "jive-edge",
+          cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
+          env: { PATH: "/usr/bin" },
+        }).pipe(Effect.provide(layer)),
+      );
 
-      expect(result.loaded.config.name).toBe("jive-edge");
-      expect(result.outDir).toBe(join(dir, "dist"));
+      expect(result.mode).toBe("offline-plan");
+      expect(result.manifestPath).toBe(join(dir, "dist", BUILD_MANIFEST_FILE));
+      expect(existsSync(result.manifestPath)).toBe(true);
+      const manifestText = readFileSync(result.manifestPath, "utf8");
+      expect(manifestText).toContain('"packageName": "jive-edge"');
+      expect(manifestText).toContain('"name": "api"');
+
       expect(fakeOs.calls).toHaveLength(1);
       const maybeCall = Option.fromUndefinedOr(fakeOs.calls[0]);
       expect(Option.isSome(maybeCall)).toBe(true);
       if (Option.isSome(maybeCall)) {
         expect(maybeCall.value.command).toBe("bun");
-        expect(maybeCall.value.args).toEqual(["x", "wrangler", "deploy", "--dry-run", "--outdir", "dist"]);
+        expect(Option.fromUndefinedOr(maybeCall.value.args[0])).toEqual(Option.some("-e"));
+        expect(Option.fromUndefinedOr(maybeCall.value.args[2])).toEqual(Option.some("alchemy.run.ts"));
+        expect(Option.fromUndefinedOr(maybeCall.value.args[3])).toEqual(Option.some("ci"));
+        expect(Option.isSome(maybeCall.value.maybeEnv)).toBe(true);
+        if (Option.isSome(maybeCall.value.maybeEnv)) {
+          expect(Record.get(maybeCall.value.maybeEnv.value, JIVE_ALCHEMY_OFFLINE_STATE_ENV)).toEqual(Option.some("1"));
+        }
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("fails cleanly when wrangler dry-run exits non-zero", async () => {
-    const dir = makeFixtureWorkerDir();
+  test("runs live alchemy plan --no-input when Cloudflare credentials are present", async () => {
+    const dir = makeFixtureBackendDir();
     try {
-      const fakeOs = makeFakeOSPlatform(dir, () => ({ exitCode: 1, stdout: "", stderr: "Bundle error: missing entry" }));
+      const fakeOs = makeFakeOSPlatform(dir, () => ({
+        exitCode: 0,
+        stdout: "Plan ready",
+        stderr: "",
+      }));
       const layer = Layer.mergeAll(BunFileSystem.layer, fakeOs.layer);
 
-      const err = await Effect.runPromise(Effect.flip(buildWorker({ rootDir: dir, cloudflare: DEFAULT_CLOUDFLARE_CONFIG }).pipe(Effect.provide(layer))));
-      expect(err).toContain("wrangler deploy --dry-run exited with code 1");
-      expect(err).toContain("Bundle error: missing entry");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("auditWranglerConfig (cicd audit)", () => {
-  test("passes valid wrangler config with no plaintext secrets", async () => {
-    const dir = makeFixtureWorkerDir();
-    try {
-      const loaded = await Effect.runPromise(auditWranglerConfig(dir, DEFAULT_CLOUDFLARE_CONFIG).pipe(Effect.provide(BunFileSystem.layer)));
-      expect(loaded.config.name).toBe("jive-edge");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("fails when wrangler config contains plaintext secrets in vars", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "cf-audit-secret-"));
-    try {
-      writeFileSync(
-        join(dir, "wrangler.toml"),
-        `name = "leaky"\nmain = "src/index.ts"\ncompatibility_date = "2026-09-01"\n[vars]\nJWT_SECRET = "plain-secret"\n`,
-      );
-      const err = await Effect.runPromise(Effect.flip(auditWranglerConfig(dir, DEFAULT_CLOUDFLARE_CONFIG).pipe(Effect.provide(BunFileSystem.layer))));
-      expect(err).toContain("Plaintext secret(s) forbidden");
-      expect(err).toContain("vars.JWT_SECRET");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("verifyDistArtifacts (cicd upload-artifacts)", () => {
-  test("succeeds when dist/ contains built Worker files", async () => {
-    const dir = makeFixtureWorkerDir();
-    try {
-      mkdirSync(join(dir, "dist"), { recursive: true });
-      writeFileSync(join(dir, "dist", "index.js"), "export default { fetch() { return new Response('ok'); } };\n");
-
       const result = await Effect.runPromise(
-        verifyDistArtifacts({ rootDir: dir, cloudflare: DEFAULT_CLOUDFLARE_CONFIG }).pipe(Effect.provide(BunFileSystem.layer)),
+        buildBackend({
+          rootDir: dir,
+          packageName: "jive-edge",
+          cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
+          env: {
+            CLOUDFLARE_ACCOUNT_ID: VALID_ACCOUNT_ID,
+            CLOUDFLARE_API_TOKEN: "cf-plan-token",
+          },
+        }).pipe(Effect.provide(layer)),
       );
-      expect(result.fileCount).toBe(1);
+
+      expect(result.mode).toBe("live-plan");
+      expect(fakeOs.calls).toHaveLength(1);
+      const maybeCall = Option.fromUndefinedOr(fakeOs.calls[0]);
+      expect(Option.isSome(maybeCall)).toBe(true);
+      if (Option.isSome(maybeCall)) {
+        expect(maybeCall.value.command).toBe("bun");
+        expect(maybeCall.value.args).toEqual(["x", "alchemy", "plan", "--no-input", "--stage", "ci"]);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("fails when dist/ is missing or empty", async () => {
-    const dir = makeFixtureWorkerDir();
+  test("fails cleanly when Alchemy verification exits non-zero", async () => {
+    const dir = makeFixtureBackendDir();
+    try {
+      const fakeOs = makeFakeOSPlatform(dir, () => ({
+        exitCode: 1,
+        stdout: "",
+        stderr: "Stack evaluation error",
+      }));
+      const layer = Layer.mergeAll(BunFileSystem.layer, fakeOs.layer);
+
+      const err = await Effect.runPromise(
+        Effect.flip(
+          buildBackend({
+            rootDir: dir,
+            packageName: "jive-edge",
+            cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
+            env: {},
+          }).pipe(Effect.provide(layer)),
+        ),
+      );
+      expect(err).toContain("alchemy offline plan exited with code 1");
+      expect(err).toContain("Stack evaluation error");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("verifyBuildArtifacts (cicd upload-artifacts)", () => {
+  test("verifies dist/ and dist/alchemy-build.json manifest", async () => {
+    const dir = makeFixtureBackendDir();
     try {
       const missingErr = await Effect.runPromise(
-        Effect.flip(verifyDistArtifacts({ rootDir: dir, cloudflare: DEFAULT_CLOUDFLARE_CONFIG }).pipe(Effect.provide(BunFileSystem.layer))),
+        Effect.flip(
+          verifyBuildArtifacts({
+            rootDir: dir,
+            cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
+          }).pipe(Effect.provide(BunFileSystem.layer)),
+        ),
       );
       expect(missingErr).toContain("is missing");
 
-      mkdirSync(join(dir, "dist"), { recursive: true });
-      const emptyErr = await Effect.runPromise(
-        Effect.flip(verifyDistArtifacts({ rootDir: dir, cloudflare: DEFAULT_CLOUDFLARE_CONFIG }).pipe(Effect.provide(BunFileSystem.layer))),
+      const fakeOs = makeFakeOSPlatform(dir, () => ({
+        exitCode: 0,
+        stdout: "{}",
+        stderr: "",
+      }));
+      await Effect.runPromise(
+        buildBackend({
+          rootDir: dir,
+          packageName: "jive-edge",
+          cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
+          env: {},
+        }).pipe(Effect.provide(Layer.mergeAll(BunFileSystem.layer, fakeOs.layer))),
       );
-      expect(emptyErr).toContain("is empty");
+
+      const verified = await Effect.runPromise(
+        verifyBuildArtifacts({
+          rootDir: dir,
+          cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
+        }).pipe(Effect.provide(BunFileSystem.layer)),
+      );
+      expect(verified.fileCount).toBe(1);
+      expect(verified.manifest.packageName).toBe("jive-edge");
+      expect(verified.manifest.workers).toHaveLength(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 });
 
-describe("deployWorker (cicd deploy)", () => {
-  test("applies D1 migrations and runs wrangler deploy with mocked OSPlatform and env credentials", async () => {
-    const dir = makeFixtureWorkerDir();
+describe("deployBackend (cicd deploy)", () => {
+  test("runs alchemy deploy --yes --no-input --stage <stage> with mocked OSPlatform and env credentials", async () => {
+    const dir = makeFixtureBackendDir();
     try {
-      const fakeOs = makeFakeOSPlatform(dir, () => ({ exitCode: 0, stdout: "ok", stderr: "" }));
+      const fakeOs = makeFakeOSPlatform(dir, () => ({
+        exitCode: 0,
+        stdout: "Deployed",
+        stderr: "",
+      }));
       const layer = Layer.mergeAll(BunFileSystem.layer, fakeOs.layer);
       const masked: Array<string> = [];
 
+      const cloudflare: CloudflareConfig = {
+        ...DEFAULT_CLOUDFLARE_CONFIG,
+        environments: Option.some({
+          Production: {
+            url: Option.none(),
+            stage: Option.some("prod"),
+            connection: Option.none(),
+            requiredSecrets: Option.none(),
+            adopt: Option.some(true),
+            force: Option.none(),
+          },
+        }),
+      };
+
       const result = await Effect.runPromise(
-        deployWorker({
+        deployBackend({
           rootDir: dir,
-          cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
+          packageName: "jive-edge",
+          cloudflare,
           environment: "Production",
           context: PIPELINE_CONTEXT,
           env: {
@@ -224,7 +308,6 @@ describe("deployWorker (cicd deploy)", () => {
             ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.invalid",
           },
           fetchFn: unusedFetch,
-          sleep: async () => {},
           now: () => 1_000,
           maskSecret: (secret) => {
             masked.push(secret);
@@ -232,26 +315,28 @@ describe("deployWorker (cicd deploy)", () => {
         }).pipe(Effect.provide(layer)),
       );
 
-      expect(result.workerName).toBe("jive-edge");
-      expect(result.credentialsSource).toBe("environment");
-      expect(result.appliedMigrations).toHaveLength(1);
+      expect(result).toEqual({
+        packageName: "jive-edge",
+        stackEntrypoint: "alchemy.run.ts",
+        environment: "Production",
+        stage: "prod",
+        credentialsSource: "environment",
+        workerCount: 1,
+      });
       expect(masked).toEqual(["cf-secret-token"]);
 
-      expect(fakeOs.calls).toHaveLength(2);
-      const maybeFirstCall = Option.fromUndefinedOr(fakeOs.calls[0]);
-      const maybeSecondCall = Option.fromUndefinedOr(fakeOs.calls[1]);
-      expect(Option.isSome(maybeFirstCall)).toBe(true);
-      expect(Option.isSome(maybeSecondCall)).toBe(true);
-      if (Option.isSome(maybeFirstCall) && Option.isSome(maybeSecondCall)) {
-        expect(maybeFirstCall.value.args).toEqual(["x", "wrangler", "d1", "migrations", "apply", "jive-edge-db", "--remote"]);
-        expect(maybeSecondCall.value.args).toEqual(["x", "wrangler", "deploy"]);
-
-        const maybeDeployEnv = maybeSecondCall.value.maybeEnv;
-        expect(Option.isSome(maybeDeployEnv)).toBe(true);
-        if (Option.isSome(maybeDeployEnv)) {
-          expect(Record.get(maybeDeployEnv.value, "CLOUDFLARE_ACCOUNT_ID")).toEqual(Option.some(VALID_ACCOUNT_ID));
-          expect(Record.get(maybeDeployEnv.value, "CLOUDFLARE_API_TOKEN")).toEqual(Option.some("cf-secret-token"));
-          expect(Record.get(maybeDeployEnv.value, "ACTIONS_ID_TOKEN_REQUEST_TOKEN")).toEqual(Option.none());
+      expect(fakeOs.calls).toHaveLength(1);
+      const maybeCall = Option.fromUndefinedOr(fakeOs.calls[0]);
+      expect(Option.isSome(maybeCall)).toBe(true);
+      if (Option.isSome(maybeCall)) {
+        expect(maybeCall.value.command).toBe("bun");
+        expect(maybeCall.value.args).toEqual(["x", "alchemy", "deploy", "--yes", "--no-input", "--stage", "prod", "--adopt"]);
+        expect(Option.isSome(maybeCall.value.maybeEnv)).toBe(true);
+        if (Option.isSome(maybeCall.value.maybeEnv)) {
+          expect(Record.get(maybeCall.value.maybeEnv.value, "CLOUDFLARE_ACCOUNT_ID")).toEqual(Option.some(VALID_ACCOUNT_ID));
+          expect(Record.get(maybeCall.value.maybeEnv.value, "CLOUDFLARE_API_TOKEN")).toEqual(Option.some("cf-secret-token"));
+          expect(Record.get(maybeCall.value.maybeEnv.value, "ALCHEMY_STAGE")).toEqual(Option.some("prod"));
+          expect(Record.get(maybeCall.value.maybeEnv.value, "ACTIONS_ID_TOKEN_REQUEST_TOKEN")).toEqual(Option.none());
         }
       }
     } finally {
@@ -259,17 +344,24 @@ describe("deployWorker (cicd deploy)", () => {
     }
   });
 
-  test("issues Jive OIDC credentials, waits for D1 propagation, and deploys without hitting live Cloudflare", async () => {
-    const dir = makeFixtureWorkerDir();
+  test("issues Jive OIDC credentials and invokes alchemy deploy without hitting live Cloudflare", async () => {
+    const dir = makeFixtureBackendDir();
     try {
-      const fakeOs = makeFakeOSPlatform(dir, () => ({ exitCode: 0, stdout: "ok", stderr: "" }));
+      const fakeOs = makeFakeOSPlatform(dir, () => ({
+        exitCode: 0,
+        stdout: "Deployed",
+        stderr: "",
+      }));
       const layer = Layer.mergeAll(BunFileSystem.layer, fakeOs.layer);
-      let d1Probed = false;
 
       const mockFetch: HttpFetch = async (input) => {
         const url = typeof input === "string" ? input : input.toString();
         if (url.startsWith("https://oidc.github.invalid/token")) return Response.json({ value: "oidc-jwt" });
-        if (url === "https://api.jive.sh/api/query") return Response.json({ status: "success", value: "https://jive-sh.convex.cloud" });
+        if (url === "https://api.jive.sh/api/query")
+          return Response.json({
+            status: "success",
+            value: "https://jive-sh.convex.cloud",
+          });
         if (url === "https://jive-sh.convex.site/ci/connectors/issue") {
           return Response.json({
             status: "issued",
@@ -280,22 +372,17 @@ describe("deployWorker (cicd deploy)", () => {
             },
           });
         }
-        if (url.includes("/d1/database/11111111-2222-3333-4444-555555555555/query")) {
-          d1Probed = true;
-          return Response.json({ success: true });
-        }
-        return new Response("unexpected url", { status: 500 });
-      };
-
-      const cloudflare: CloudflareConfig = {
-        ...DEFAULT_CLOUDFLARE_CONFIG,
-        connection: Option.some("cloudflare:jd7bbgawdzscjkt4v8ne88b5r98mgeft"),
+        return new Response("unexpected", { status: 500 });
       };
 
       const result = await Effect.runPromise(
-        deployWorker({
+        deployBackend({
           rootDir: dir,
-          cloudflare,
+          packageName: "jive-edge",
+          cloudflare: {
+            ...DEFAULT_CLOUDFLARE_CONFIG,
+            connection: Option.some("cloudflare:jd7bbgawdzscjkt4v8ne88b5r98mgeft"),
+          },
           environment: "Production",
           context: PIPELINE_CONTEXT,
           env: {
@@ -303,63 +390,14 @@ describe("deployWorker (cicd deploy)", () => {
             ACTIONS_ID_TOKEN_REQUEST_TOKEN: "actions-bearer",
           },
           fetchFn: mockFetch,
-          sleep: async () => {},
           now: () => 5_000,
           maskSecret: () => {},
         }).pipe(Effect.provide(layer)),
       );
 
-      expect(d1Probed).toBe(true);
       expect(result.credentialsSource).toBe("jive-oidc");
-      expect(fakeOs.calls).toHaveLength(2);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("skips D1 migrations when d1Migrations is false and stops if migration fails", async () => {
-    const dir = makeFixtureWorkerDir();
-    try {
-      const skipOs = makeFakeOSPlatform(dir, () => ({ exitCode: 0, stdout: "ok", stderr: "" }));
-      const skipResult = await Effect.runPromise(
-        deployWorker({
-          rootDir: dir,
-          cloudflare: { ...DEFAULT_CLOUDFLARE_CONFIG, d1Migrations: Option.some(false) },
-          environment: "Production",
-          context: PIPELINE_CONTEXT,
-          env: { CLOUDFLARE_ACCOUNT_ID: VALID_ACCOUNT_ID, CLOUDFLARE_API_TOKEN: "cf-token" },
-          fetchFn: unusedFetch,
-          sleep: async () => {},
-          now: () => 1_000,
-          maskSecret: () => {},
-        }).pipe(Effect.provide(Layer.mergeAll(BunFileSystem.layer, skipOs.layer))),
-      );
-      expect(skipResult.appliedMigrations).toEqual([]);
-      expect(skipOs.calls).toHaveLength(1);
-      const maybeSkipCall = Option.fromUndefinedOr(skipOs.calls[0]);
-      expect(Option.isSome(maybeSkipCall)).toBe(true);
-      if (Option.isSome(maybeSkipCall)) {
-        expect(maybeSkipCall.value.args).toEqual(["x", "wrangler", "deploy"]);
-      }
-
-      const failOs = makeFakeOSPlatform(dir, () => ({ exitCode: 1, stdout: "", stderr: "SQL syntax error" }));
-      const failErr = await Effect.runPromise(
-        Effect.flip(
-          deployWorker({
-            rootDir: dir,
-            cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
-            environment: "Production",
-            context: PIPELINE_CONTEXT,
-            env: { CLOUDFLARE_ACCOUNT_ID: VALID_ACCOUNT_ID, CLOUDFLARE_API_TOKEN: "cf-token" },
-            fetchFn: unusedFetch,
-            sleep: async () => {},
-            now: () => 1_000,
-            maskSecret: () => {},
-          }).pipe(Effect.provide(Layer.mergeAll(BunFileSystem.layer, failOs.layer))),
-        ),
-      );
-      expect(failErr).toContain("wrangler d1 migrations apply jive-edge-db exited with code 1");
-      expect(failOs.calls).toHaveLength(1);
+      expect(result.stage).toBe("production");
+      expect(fakeOs.calls).toHaveLength(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

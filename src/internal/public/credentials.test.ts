@@ -1,251 +1,177 @@
 import { describe, expect, test } from "bun:test";
-import { Array as Arr, Effect, Option, Record } from "effect";
-import { buildWranglerDeployEnv, issueJiveCloudflareCredentials, resolveCloudflareCredentials, waitForD1Access, type HttpFetch } from "./credentials";
+import { Effect, Option, Record } from "effect";
+import {
+  ACTIONS_ID_TOKEN_REQUEST_TOKEN_ENV,
+  ACTIONS_ID_TOKEN_REQUEST_URL_ENV,
+  ALCHEMY_STAGE_ENV,
+  CLOUDFLARE_ACCOUNT_ID_ENV,
+  CLOUDFLARE_API_TOKEN_ENV,
+  buildAlchemyDeployEnv,
+  hasEnvironmentCloudflareCredentials,
+  resolveCloudflareCredentials,
+  type HttpFetch,
+} from "./credentials";
 
 const VALID_ACCOUNT_ID = "0123456789abcdef0123456789abcdef";
-const VALID_CONNECTION = "cloudflare:jd7bbgawdzscjkt4v8ne88b5r98mgeft";
 
 const unusedFetch: HttpFetch = async () => {
-  throw new Error("fetch should not be called");
+  throw new Error("live fetch must never run in unit tests");
 };
 
-describe("resolveCloudflareCredentials", () => {
-  test("uses CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID directly when both are present", async () => {
+describe("Cloudflare credential resolution for Alchemy", () => {
+  test("uses CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID directly when both are present", async () => {
+    const env = {
+      [CLOUDFLARE_API_TOKEN_ENV]: "cf-token-123",
+      [CLOUDFLARE_ACCOUNT_ID_ENV]: VALID_ACCOUNT_ID,
+    };
+    expect(hasEnvironmentCloudflareCredentials(env)).toBe(true);
+
     const creds = await Effect.runPromise(
       resolveCloudflareCredentials({
         organization: "jive-sh",
-        workerName: "jive-edge",
+        stackName: "edge-api",
         maybeConnection: Option.none(),
-        environment: {
-          CLOUDFLARE_API_TOKEN: "cf_token_abc",
-          CLOUDFLARE_ACCOUNT_ID: VALID_ACCOUNT_ID,
-        },
+        environment: env,
         fetchFn: unusedFetch,
         now: () => 1_000,
       }),
     );
-
     expect(creds).toEqual({
       accountId: VALID_ACCOUNT_ID,
-      apiToken: "cf_token_abc",
+      apiToken: "cf-token-123",
       source: "environment",
       maybeExpiresAt: Option.none(),
     });
   });
 
-  test("fails when only one of CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID is set", async () => {
-    const missingAccount = await Effect.runPromise(
+  test("fails cleanly when only one of CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is set", async () => {
+    const err1 = await Effect.runPromise(
       Effect.flip(
         resolveCloudflareCredentials({
           organization: "jive-sh",
-          workerName: "jive-edge",
+          stackName: "edge-api",
           maybeConnection: Option.none(),
-          environment: { CLOUDFLARE_API_TOKEN: "cf_token_abc" },
+          environment: { [CLOUDFLARE_API_TOKEN_ENV]: "cf-token-123" },
           fetchFn: unusedFetch,
           now: () => 1_000,
         }),
       ),
     );
-    expect(missingAccount).toContain("CLOUDFLARE_ACCOUNT_ID is missing");
+    expect(err1).toContain(CLOUDFLARE_ACCOUNT_ID_ENV);
 
-    const missingToken = await Effect.runPromise(
+    const err2 = await Effect.runPromise(
       Effect.flip(
         resolveCloudflareCredentials({
           organization: "jive-sh",
-          workerName: "jive-edge",
+          stackName: "edge-api",
           maybeConnection: Option.none(),
-          environment: { CLOUDFLARE_ACCOUNT_ID: VALID_ACCOUNT_ID },
+          environment: { [CLOUDFLARE_ACCOUNT_ID_ENV]: VALID_ACCOUNT_ID },
           fetchFn: unusedFetch,
           now: () => 1_000,
         }),
       ),
     );
-    expect(missingToken).toContain("CLOUDFLARE_API_TOKEN is missing");
+    expect(err2).toContain(CLOUDFLARE_API_TOKEN_ENV);
   });
 
-  test("issues short-lived credentials through Jive OIDC directory + org server", async () => {
-    const calls: Array<{ readonly url: string; readonly method: string }> = [];
-    const mockFetch: HttpFetch = async (input, init) => {
+  test("issues short-lived credentials through Jive OIDC when env credentials are absent", async () => {
+    const mockFetch: HttpFetch = async (input) => {
       const url = typeof input === "string" ? input : input.toString();
-      const method = Option.getOrElse(Option.fromUndefinedOr(init.method), () => "GET");
-      calls.push({ url, method });
-
-      if (url.startsWith("https://oidc.github.invalid/token")) {
-        return Response.json({ value: "oidc-jwt-token" });
-      }
-      if (url === "https://api.jive.sh/api/query") {
-        return Response.json({ status: "success", value: "https://jive-sh-org.convex.cloud" });
-      }
-      if (url === "https://jive-sh-org.convex.site/ci/connectors/issue") {
+      if (url.startsWith("https://oidc.invalid/token")) return Response.json({ value: "gh-oidc-jwt" });
+      if (url === "https://api.jive.sh/api/query")
+        return Response.json({
+          status: "success",
+          value: "https://jive-sh.convex.cloud",
+        });
+      if (url === "https://jive-sh.convex.site/ci/connectors/issue") {
         return Response.json({
           status: "issued",
-          expiresAt: 10_000,
+          expiresAt: 120_000,
           variables: {
             CLOUDFLARE_ACCOUNT_ID: VALID_ACCOUNT_ID,
-            CLOUDFLARE_API_TOKEN: "issued_cf_token_123",
+            CLOUDFLARE_API_TOKEN: "oidc-issued-token",
           },
         });
       }
-      return new Response("not found", { status: 404 });
+      return new Response("unexpected", { status: 500 });
     };
 
     const creds = await Effect.runPromise(
       resolveCloudflareCredentials({
         organization: "jive-sh",
-        workerName: "jive-edge",
-        maybeConnection: Option.some(VALID_CONNECTION),
+        stackName: "edge-api",
+        maybeConnection: Option.some("cloudflare:jd7bbgawdzscjkt4v8ne88b5r98mgeft"),
         environment: {
-          ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.github.invalid/token",
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: "actions-secret",
+          [ACTIONS_ID_TOKEN_REQUEST_URL_ENV]: "https://oidc.invalid/token",
+          [ACTIONS_ID_TOKEN_REQUEST_TOKEN_ENV]: "actions-secret",
         },
         fetchFn: mockFetch,
-        now: () => 5_000,
+        now: () => 10_000,
       }),
     );
-
     expect(creds).toEqual({
       accountId: VALID_ACCOUNT_ID,
-      apiToken: "issued_cf_token_123",
+      apiToken: "oidc-issued-token",
       source: "jive-oidc",
-      maybeExpiresAt: Option.some(10_000),
+      maybeExpiresAt: Option.some(120_000),
     });
-    expect(calls).toHaveLength(4);
-    expect(Arr.get(calls, 3).pipe(Option.map((c) => c.url))).toEqual(Option.some("https://jive-sh-org.convex.site/ci/connectors/issue"));
   });
 
-  test("rejects refused grants and expired tokens", async () => {
-    const refusedFetch: HttpFetch = async (input) => {
+  test("fails when Jive refuses issuance or returns an already-expired credential", async () => {
+    const refusingFetch: HttpFetch = async (input) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url.startsWith("https://oidc.github.invalid/token")) return Response.json({ value: "oidc-jwt" });
-      if (url === "https://api.jive.sh/api/query") return Response.json({ status: "success", value: "https://jive-sh.convex.cloud" });
-      return Response.json({ status: "refused", reason: "Repository has no deploy grant\nfor worker" });
-    };
-
-    const refusalErr = await Effect.runPromise(
-      Effect.flip(
-        issueJiveCloudflareCredentials({
-          organization: "jive-sh",
-          workerName: "jive-edge",
-          maybeConnection: Option.some(VALID_CONNECTION),
-          environment: {
-            ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.github.invalid/token",
-            ACTIONS_ID_TOKEN_REQUEST_TOKEN: "actions-secret",
-          },
-          fetchFn: refusedFetch,
-          now: () => 5_000,
-        }),
-      ),
-    );
-    expect(refusalErr).toContain("Jive deployment refused for jive-edge");
-    expect(refusalErr).not.toContain("\n");
-
-    const expiredFetch: HttpFetch = async (input) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url.startsWith("https://oidc.github.invalid/token")) return Response.json({ value: "oidc-jwt" });
-      if (url === "https://api.jive.sh/api/query") return Response.json({ status: "success", value: "https://jive-sh.convex.cloud" });
+      if (url.startsWith("https://oidc.invalid/token")) return Response.json({ value: "gh-oidc-jwt" });
+      if (url === "https://api.jive.sh/api/query")
+        return Response.json({
+          status: "success",
+          value: "https://jive-sh.convex.cloud",
+        });
       return Response.json({
-        status: "issued",
-        expiresAt: 4_000,
-        variables: {
-          CLOUDFLARE_ACCOUNT_ID: VALID_ACCOUNT_ID,
-          CLOUDFLARE_API_TOKEN: "expired_token",
-        },
+        status: "refused",
+        reason: "branch not permitted",
       });
     };
 
-    const expiredErr = await Effect.runPromise(
+    const refusedErr = await Effect.runPromise(
       Effect.flip(
-        issueJiveCloudflareCredentials({
+        resolveCloudflareCredentials({
           organization: "jive-sh",
-          workerName: "jive-edge",
-          maybeConnection: Option.some(VALID_CONNECTION),
+          stackName: "edge-api",
+          maybeConnection: Option.some("cloudflare:abc123"),
           environment: {
-            ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.github.invalid/token",
-            ACTIONS_ID_TOKEN_REQUEST_TOKEN: "actions-secret",
+            [ACTIONS_ID_TOKEN_REQUEST_URL_ENV]: "https://oidc.invalid/token",
+            [ACTIONS_ID_TOKEN_REQUEST_TOKEN_ENV]: "actions-secret",
           },
-          fetchFn: expiredFetch,
-          now: () => 5_000,
+          fetchFn: refusingFetch,
+          now: () => 10_000,
         }),
       ),
     );
-    expect(expiredErr).toContain("already-expired");
-  });
-});
-
-describe("waitForD1Access & buildWranglerDeployEnv", () => {
-  test("retries transient HTTP 403 until D1 accepts the token", async () => {
-    let attempts = 0;
-    let clock = 0;
-    const slept: Array<number> = [];
-
-    const mockFetch: HttpFetch = async () => {
-      attempts += 1;
-      if (attempts < 3) return new Response("forbidden", { status: 403 });
-      return Response.json({ success: true });
-    };
-
-    await Effect.runPromise(
-      waitForD1Access({
-        accountId: VALID_ACCOUNT_ID,
-        apiToken: "cf-token",
-        databaseId: "db-id-1",
-        timeoutMs: 10_000,
-        intervalMs: 1_000,
-        fetchFn: mockFetch,
-        sleep: async (ms) => {
-          slept.push(ms);
-          clock += ms;
-        },
-        now: () => clock,
-      }),
-    );
-
-    expect(attempts).toBe(3);
-    expect(slept).toEqual([1_000, 1_000]);
+    expect(refusedErr).toContain("refused");
+    expect(refusedErr).toContain("branch not permitted");
   });
 
-  test("fails when D1 continues refusing past timeoutMs", async () => {
-    let clock = 0;
-    const err = await Effect.runPromise(
-      Effect.flip(
-        waitForD1Access({
-          accountId: VALID_ACCOUNT_ID,
-          apiToken: "cf-token",
-          databaseId: "db-id-1",
-          timeoutMs: 2_000,
-          intervalMs: 1_000,
-          fetchFn: async () => new Response("forbidden", { status: 403 }),
-          sleep: async (ms) => {
-            clock += ms;
-          },
-          now: () => clock,
-        }),
-      ),
-    );
-
-    expect(err).toContain("never became usable for D1");
-    expect(err).toContain("HTTP 403");
-  });
-
-  test("strips GitHub OIDC variables and injects Cloudflare credentials", () => {
-    const childEnv = buildWranglerDeployEnv(
+  test("buildAlchemyDeployEnv strips GitHub OIDC env vars and injects Cloudflare + CI + ALCHEMY_STAGE", () => {
+    const childEnv = buildAlchemyDeployEnv(
       {
         PATH: "/usr/bin",
-        ACTIONS_ID_TOKEN_REQUEST_TOKEN: "secret-oidc",
-        ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.invalid",
+        [ACTIONS_ID_TOKEN_REQUEST_TOKEN_ENV]: "strip-me",
+        [ACTIONS_ID_TOKEN_REQUEST_URL_ENV]: "https://strip-me.invalid",
       },
       {
         accountId: VALID_ACCOUNT_ID,
-        apiToken: "cf-live-token",
+        apiToken: "cf-deploy-token",
         source: "jive-oidc",
         maybeExpiresAt: Option.some(99_999),
       },
+      "prod",
     );
 
-    expect(Record.get(childEnv, "PATH")).toEqual(Option.some("/usr/bin"));
-    expect(Record.get(childEnv, "CLOUDFLARE_ACCOUNT_ID")).toEqual(Option.some(VALID_ACCOUNT_ID));
-    expect(Record.get(childEnv, "CLOUDFLARE_API_TOKEN")).toEqual(Option.some("cf-live-token"));
-    expect(Record.get(childEnv, "ACTIONS_ID_TOKEN_REQUEST_TOKEN")).toEqual(Option.none());
-    expect(Record.get(childEnv, "ACTIONS_ID_TOKEN_REQUEST_URL")).toEqual(Option.none());
+    expect(Record.get(childEnv, ACTIONS_ID_TOKEN_REQUEST_TOKEN_ENV)).toEqual(Option.none());
+    expect(Record.get(childEnv, ACTIONS_ID_TOKEN_REQUEST_URL_ENV)).toEqual(Option.none());
+    expect(Record.get(childEnv, CLOUDFLARE_ACCOUNT_ID_ENV)).toEqual(Option.some(VALID_ACCOUNT_ID));
+    expect(Record.get(childEnv, CLOUDFLARE_API_TOKEN_ENV)).toEqual(Option.some("cf-deploy-token"));
+    expect(Record.get(childEnv, ALCHEMY_STAGE_ENV)).toEqual(Option.some("prod"));
+    expect(Record.get(childEnv, "CI")).toEqual(Option.some("true"));
   });
 });

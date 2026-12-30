@@ -5,7 +5,7 @@ import { deploy } from "./deploy";
 import { deployPlan } from "./deploy-plan";
 import { uploadArtifacts } from "./upload-artifacts";
 
-/** The six hooks Jive's reusable CI/CD pipeline invokes on a Cloudflare Workers + D1 package. */
+/** The six hooks Jive's reusable CI/CD pipeline invokes on an Alchemy Cloudflare backend package. */
 export const cicd = {
   "build-plan": buildPlan,
   build,
