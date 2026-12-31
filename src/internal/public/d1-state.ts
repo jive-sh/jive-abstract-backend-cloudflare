@@ -158,6 +158,15 @@ const D1ErrorEnvelopeSchema = Schema.Struct({
 });
 
 type D1SqlParam = string | number | boolean;
+type D1Row = Readonly<Record<string, unknown>>;
+type D1Rows = ReadonlyArray<D1Row>;
+
+interface ResolvedD1StateConfig {
+  readonly accountId: string;
+  readonly apiToken: string;
+  readonly databaseName: string;
+  readonly maybeDatabaseId: Option.Option<string>;
+}
 
 interface D1HttpResponse {
   readonly status: number;
@@ -282,17 +291,9 @@ function readRowString(row: Readonly<Record<string, unknown>>, column: string): 
  */
 export function makeCloudflareD1StateService(
   options: CloudflareD1StateOptions = DEFAULT_CLOUDFLARE_D1_STATE_OPTIONS,
-): Effect.Effect<AlchemyState.StateService, never, never> {
+): Effect.Effect<AlchemyState.StateService> {
   return Effect.gen(function* () {
-    const resolveConfig = (): Effect.Effect<
-      {
-        readonly accountId: string;
-        readonly apiToken: string;
-        readonly databaseName: string;
-        readonly maybeDatabaseId: Option.Option<string>;
-      },
-      AlchemyState.StateStoreError
-    > =>
+    const resolveConfig = (): Effect.Effect<ResolvedD1StateConfig, AlchemyState.StateStoreError> =>
       Effect.gen(function* () {
         const env = Option.getOrElse(options.maybeEnvironment, () => currentEnvironment());
         const maybeAccountId = Option.orElse(nonEmpty(options.maybeAccountId), () => nonEmptyEnv(env, CLOUDFLARE_ACCOUNT_ID_ENV));
@@ -340,15 +341,15 @@ export function makeCloudflareD1StateService(
                 Authorization: `Bearer ${input.apiToken}`,
                 "Content-Type": "application/json",
               };
+              const baseInit: RequestInit = {
+                method: input.method,
+                redirect: "error",
+                signal: AbortSignal.timeout(30_000),
+                headers,
+              };
               const init: RequestInit = Option.match(input.maybeBody, {
-                onNone: () => ({ method: input.method, redirect: "error" as const, signal: AbortSignal.timeout(30_000), headers }),
-                onSome: (body) => ({
-                  method: input.method,
-                  redirect: "error" as const,
-                  signal: AbortSignal.timeout(30_000),
-                  headers,
-                  body: JSON.stringify(body),
-                }),
+                onNone: () => baseInit,
+                onSome: (body) => ({ ...baseInit, body: JSON.stringify(body) }),
               });
               const response = await options.fetchFn(url, init);
               const text = await response.text();
@@ -425,7 +426,7 @@ export function makeCloudflareD1StateService(
       readonly sql: string;
       readonly params: ReadonlyArray<D1SqlParam>;
       readonly doing: string;
-    }): Effect.Effect<ReadonlyArray<Readonly<Record<string, unknown>>>, AlchemyState.StateStoreError> =>
+    }): Effect.Effect<D1Rows, AlchemyState.StateStoreError> =>
       Effect.gen(function* () {
         const body: Readonly<Record<string, unknown>> = input.params.length > 0 ? { sql: input.sql, params: input.params } : { sql: input.sql };
         const response = yield* sendD1Request({
@@ -529,11 +530,7 @@ export function makeCloudflareD1StateService(
 
     const ready = yield* Effect.cached(initialize);
 
-    const query = (
-      sql: string,
-      params: ReadonlyArray<D1SqlParam>,
-      doing: string,
-    ): Effect.Effect<ReadonlyArray<Readonly<Record<string, unknown>>>, AlchemyState.StateStoreError> =>
+    const query = (sql: string, params: ReadonlyArray<D1SqlParam>, doing: string): Effect.Effect<D1Rows, AlchemyState.StateStoreError> =>
       Effect.gen(function* () {
         const connection = yield* ready;
         return yield* executeQuery({ ...connection, sql, params, doing });
