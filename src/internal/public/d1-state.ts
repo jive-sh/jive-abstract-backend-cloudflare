@@ -1,5 +1,5 @@
 import * as AlchemyState from "alchemy/State";
-import { Array as Arr, Effect, Layer, Option, Predicate, Record, Schema, pipe } from "effect";
+import { Array as Arr, Effect, Layer, Option, Predicate, Record, Schema } from "effect";
 import { currentEnvironment } from "jive-abstract-library";
 import {
   CLOUDFLARE_ACCOUNT_ID_ENV,
@@ -168,6 +168,15 @@ interface ResolvedD1StateConfig {
   readonly maybeDatabaseId: Option.Option<string>;
 }
 
+interface StackStageKey {
+  readonly stack: string;
+  readonly stage: string;
+}
+
+interface ResourceKey extends StackStageKey {
+  readonly fqn: string;
+}
+
 interface D1HttpResponse {
   readonly status: number;
   readonly text: string;
@@ -181,11 +190,8 @@ function stateError(message: string, maybeStatus: Option.Option<number> = Option
 }
 
 function nonEmpty(maybeValue: Option.Option<string>): Option.Option<string> {
-  return pipe(
-    maybeValue,
-    Option.map((entry) => entry.trim()),
-    Option.filter((entry) => entry.length > 0),
-  );
+  const maybeTrimmed = Option.map(maybeValue, (entry) => entry.trim());
+  return Option.filter(maybeTrimmed, (entry) => entry.length > 0);
 }
 
 function nonEmptyEnv(env: Readonly<Record<string, string>>, key: string): Option.Option<string> {
@@ -259,11 +265,9 @@ function isReplacedResourceState(value: unknown): value is AlchemyState.Replaced
 }
 
 function decodeStatePayload(rawJson: string, label: string): Effect.Effect<unknown, AlchemyState.StateStoreError> {
-  return pipe(
-    Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))(rawJson),
-    Effect.map((parsed) => AlchemyState.reviveStateRecursive(parsed)),
-    Effect.mapError((cause) => stateError(`Cloudflare D1 state store failed to decode ${label}: ${cause.message}`)),
-  );
+  const parsed = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))(rawJson);
+  const revived = Effect.map(parsed, (value) => AlchemyState.reviveStateRecursive(value));
+  return Effect.mapError(revived, (cause) => stateError(`Cloudflare D1 state store failed to decode ${label}: ${cause.message}`));
 }
 
 function encodeStatePayload(value: unknown, label: string): Effect.Effect<Option.Option<string>, AlchemyState.StateStoreError> {
@@ -396,10 +400,12 @@ export function makeCloudflareD1StateService(
             const msg = `Cloudflare D1 state store could not list databases (${detail}).`;
             return yield* Effect.fail(stateError(msg, Option.some(response.status)));
           }
-          const decoded = yield* pipe(
-            Schema.decodeUnknownEffect(Schema.fromJsonString(D1ListResponseSchema))(response.text),
-            Effect.mapError((cause) => stateError(`Unexpected Cloudflare D1 list response shape: ${cause.message}`, Option.some(response.status))),
-          );
+          const rawDecoded = Schema.decodeUnknownEffect(Schema.fromJsonString(D1ListResponseSchema))(response.text);
+          const maybeStatus = Option.some(response.status);
+          const decoded = yield* Effect.mapError(rawDecoded, (cause) => {
+            const msg = `Unexpected Cloudflare D1 list response shape: ${cause.message}`;
+            return stateError(msg, maybeStatus);
+          });
           if (!decoded.success) {
             const detail = formatD1ErrorDetail(response.text, response.status);
             const msg = `Cloudflare D1 state store list call returned success=false (${detail}).`;
@@ -441,10 +447,12 @@ export function makeCloudflareD1StateService(
           const msg = `Cloudflare D1 state store query failed while ${input.doing} (${detail}).`;
           return yield* Effect.fail(stateError(msg, Option.some(response.status)));
         }
-        const decoded = yield* pipe(
-          Schema.decodeUnknownEffect(Schema.fromJsonString(D1QueryResponseSchema))(response.text),
-          Effect.mapError((cause) => stateError(`Unexpected Cloudflare D1 query response shape: ${cause.message}`, Option.some(response.status))),
-        );
+        const rawDecoded = Schema.decodeUnknownEffect(Schema.fromJsonString(D1QueryResponseSchema))(response.text);
+        const maybeStatus = Option.some(response.status);
+        const decoded = yield* Effect.mapError(rawDecoded, (cause) => {
+          const msg = `Unexpected Cloudflare D1 query response shape: ${cause.message}`;
+          return stateError(msg, maybeStatus);
+        });
         if (!decoded.success) {
           const detail = formatD1ErrorDetail(response.text, response.status);
           const msg = `Cloudflare D1 state store query returned success=false while ${input.doing} (${detail}).`;
@@ -493,10 +501,12 @@ export function makeCloudflareD1StateService(
             const msg = `Cloudflare D1 state store could not create database "${config.databaseName}" (${detail}).`;
             return yield* Effect.fail(stateError(msg, Option.some(createResponse.status)));
           } else {
-            const decoded = yield* pipe(
-              Schema.decodeUnknownEffect(Schema.fromJsonString(D1CreateResponseSchema))(createResponse.text),
-              Effect.mapError((cause) => stateError(`Unexpected Cloudflare D1 create response shape: ${cause.message}`, Option.some(createResponse.status))),
-            );
+            const rawDecoded = Schema.decodeUnknownEffect(Schema.fromJsonString(D1CreateResponseSchema))(createResponse.text);
+            const maybeStatus = Option.some(createResponse.status);
+            const decoded = yield* Effect.mapError(rawDecoded, (cause) => {
+              const msg = `Unexpected Cloudflare D1 create response shape: ${cause.message}`;
+              return stateError(msg, maybeStatus);
+            });
             const maybeCreated = Option.flatten(decoded.result);
             if (!decoded.success || Option.isNone(maybeCreated)) {
               const detail = formatD1ErrorDetail(createResponse.text, createResponse.status);
@@ -536,11 +546,7 @@ export function makeCloudflareD1StateService(
         return yield* executeQuery({ ...connection, sql, params, doing });
       });
 
-    const getMaybe = (request: {
-      readonly stack: string;
-      readonly stage: string;
-      readonly fqn: string;
-    }): Effect.Effect<Option.Option<AlchemyState.PersistedState>, AlchemyState.StateStoreError> =>
+    const getMaybe = (request: ResourceKey): Effect.Effect<Option.Option<AlchemyState.PersistedState>, AlchemyState.StateStoreError> =>
       Effect.gen(function* () {
         const rows = yield* query(SELECT_RESOURCE_SQL, [request.stack, request.stage, request.fqn], `reading resource "${request.fqn}"`);
         const maybeData = Option.flatMap(Arr.head(rows), (row) => readRowString(row, "data"));
@@ -554,10 +560,7 @@ export function makeCloudflareD1StateService(
         return Option.some(decoded);
       });
 
-    const getOutputMaybe = (request: {
-      readonly stack: string;
-      readonly stage: string;
-    }): Effect.Effect<Option.Option<unknown>, AlchemyState.StateStoreError> =>
+    const getOutputMaybe = (request: StackStageKey): Effect.Effect<Option.Option<unknown>, AlchemyState.StateStoreError> =>
       Effect.gen(function* () {
         const scope = `${request.stack}/${request.stage}`;
         const rows = yield* query(SELECT_STACK_OUTPUT_SQL, [request.stack, request.stage], `reading stack output for "${scope}"`);
