@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { BunFileSystem } from "@effect/platform-bun";
 import { Effect, Layer, Option, Record } from "effect";
 import { OSPlatform, type IOSPlatform, type OSPlatformImpl, type PipelineContext, type ProcessResult, type SpawnProcessInput } from "jive-abstract-library";
@@ -8,7 +8,16 @@ import { join } from "node:path";
 import { JIVE_ALCHEMY_OFFLINE_STATE_ENV } from "../../alchemy";
 import { JIVE_CLOUDFLARE_D1_READINESS_IDS_ENV, type HttpFetch } from "./credentials";
 import { DEFAULT_CLOUDFLARE_CONFIG, DEFAULT_CLOUDFLARE_ENVIRONMENT_CONFIG, type CloudflareConfig } from "./manifest";
-import { BUILD_MANIFEST_FILE, auditBackend, buildBackend, deployBackend, resolveD1ReadinessConfig, verifyBuildArtifacts } from "./operations";
+import {
+  BUILD_MANIFEST_FILE,
+  DEFAULT_DEPLOY_RUNTIME,
+  auditBackend,
+  buildBackend,
+  deployBackend,
+  maskSecretCommand,
+  resolveD1ReadinessConfig,
+  verifyBuildArtifacts,
+} from "./operations";
 
 const VALID_ACCOUNT_ID = "abcdef0123456789abcdef0123456789";
 const VALID_D1_ID = "12345678-1234-1234-1234-123456789abc";
@@ -536,6 +545,59 @@ describe("resolveD1ReadinessConfig & deployBackend (cicd deploy)", () => {
       expect(fakeOs.calls).toHaveLength(0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("maskSecretCommand & DEFAULT_DEPLOY_RUNTIME.maskSecret", () => {
+  test("formats single-line secrets as a GitHub Actions mask command", () => {
+    expect(maskSecretCommand("cf_token-123")).toBe("::add-mask::cf_token-123");
+  });
+
+  test("escapes CR, LF, CRLF, and percent characters without double-escaping", () => {
+    expect(maskSecretCommand("first line\nsecond line\n")).toBe("::add-mask::first line%0Asecond line%0A");
+    expect(maskSecretCommand("first\r\nsecond")).toBe("::add-mask::first%0D%0Asecond");
+    expect(maskSecretCommand("first\rsecond")).toBe("::add-mask::first%0Dsecond");
+    expect(maskSecretCommand("100%0A%0D%25")).toBe("::add-mask::100%250A%250D%2525");
+    expect(maskSecretCommand("50%\n100%")).toBe("::add-mask::50%25%0A100%25");
+  });
+
+  test("keeps embedded workflow command injection attempts on one escaped line", () => {
+    const lfInjected = maskSecretCommand("secret\n::error::injected");
+    expect(lfInjected).toBe("::add-mask::secret%0A::error::injected");
+    expect(lfInjected).not.toMatch(/[\r\n]/);
+
+    const crlfInjected = maskSecretCommand("secret%25\r\n::error::injected\r::warning::second");
+    expect(crlfInjected).toBe("::add-mask::secret%2525%0D%0A::error::injected%0D::warning::second");
+    expect(crlfInjected).not.toMatch(/[\r\n]/);
+  });
+
+  test("DEFAULT_DEPLOY_RUNTIME.maskSecret writes escaped ::add-mask:: only when GITHUB_ACTIONS is true", () => {
+    const maybePreviousGithubActions = Option.fromUndefinedOr(process.env["GITHUB_ACTIONS"]);
+    const written: Array<string> = [];
+    const writeSpy = spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      written.push(String(chunk));
+      return true;
+    });
+    try {
+      delete process.env["GITHUB_ACTIONS"];
+      DEFAULT_DEPLOY_RUNTIME.maskSecret("secret\n::error::injected");
+      expect(written).toEqual([]);
+
+      process.env["GITHUB_ACTIONS"] = "false";
+      DEFAULT_DEPLOY_RUNTIME.maskSecret("secret\n::error::injected");
+      expect(written).toEqual([]);
+
+      process.env["GITHUB_ACTIONS"] = "true";
+      DEFAULT_DEPLOY_RUNTIME.maskSecret("secret%25\r\n::error::injected\r::warning::second");
+      expect(written).toEqual(["::add-mask::secret%2525%0D%0A::error::injected%0D::warning::second\n"]);
+    } finally {
+      writeSpy.mockRestore();
+      if (Option.isSome(maybePreviousGithubActions)) {
+        process.env["GITHUB_ACTIONS"] = maybePreviousGithubActions.value;
+      } else {
+        delete process.env["GITHUB_ACTIONS"];
+      }
     }
   });
 });

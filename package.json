@@ -3,7 +3,7 @@
   "license": "MIT",
   "name": "jive-abstract-backend-cloudflare",
   "description": "A Jive abstract for Effect-native Cloudflare backends built on Alchemy and src/workers/*.ts discovery: validates Worker entrypoints and alchemy.run.ts, verifies stacks offline/online, audits code and secret hygiene, and deploys via Alchemy with Jive OIDC credentials.",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "peerDependencies": {
     "effect": "~4.2.0",

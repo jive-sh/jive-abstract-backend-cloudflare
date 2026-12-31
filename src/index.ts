@@ -116,6 +116,7 @@ export {
   auditBackend,
   buildBackend,
   deployBackend,
+  maskSecretCommand,
   resolveAlchemyCommand,
   resolveD1ReadinessConfig,
   verifyBuildArtifacts,

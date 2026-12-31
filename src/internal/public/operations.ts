@@ -511,6 +511,15 @@ export function deployBackend(input: DeployBackendInput): Effect.Effect<DeployBa
   });
 }
 
+/**
+ * Formats a GitHub Actions `::add-mask::` workflow command for `value`. A command ends with its line, so `%`, `\r`, and
+ * `\n` are escaped the same way GitHub's toolkit and `jive-sh/jive`'s `setup-secrets` action do; otherwise a line break
+ * would leak subsequent lines to the job log or inject another workflow command.
+ */
+export function maskSecretCommand(value: string): string {
+  return `::add-mask::${value.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A")}`;
+}
+
 /** Default runtime dependencies for `deployBackend` when invoked from the CLI. */
 export const DEFAULT_DEPLOY_RUNTIME = {
   fetchFn: defaultFetch,
@@ -518,7 +527,7 @@ export const DEFAULT_DEPLOY_RUNTIME = {
   now: () => Date.now(),
   maskSecret: (secret: string) => {
     if (Option.contains(Option.fromUndefinedOr(process.env["GITHUB_ACTIONS"]), "true")) {
-      process.stdout.write(`::add-mask::${secret}\n`);
+      process.stdout.write(`${maskSecretCommand(secret)}\n`);
     }
   },
 } as const;
