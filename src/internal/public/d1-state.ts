@@ -56,6 +56,15 @@ const LIST_STAGES_SQL = [
   "SELECT DISTINCT stage FROM alchemy_stack_output WHERE stack = ?",
   "ORDER BY stage",
 ].join(" ");
+const SELECT_RESOURCE_SQL = "SELECT data FROM alchemy_resource_state WHERE stack = ? AND stage = ? AND fqn = ?";
+const SELECT_REPLACED_SQL = "SELECT data FROM alchemy_resource_state WHERE stack = ? AND stage = ? AND status = 'replaced' ORDER BY fqn";
+const DELETE_RESOURCE_SQL = "DELETE FROM alchemy_resource_state WHERE stack = ? AND stage = ? AND fqn = ?";
+const DELETE_STACK_RESOURCES_SQL = "DELETE FROM alchemy_resource_state WHERE stack = ?";
+const DELETE_STACK_OUTPUTS_SQL = "DELETE FROM alchemy_stack_output WHERE stack = ?";
+const DELETE_STAGE_RESOURCES_SQL = "DELETE FROM alchemy_resource_state WHERE stack = ? AND stage = ?";
+const DELETE_STAGE_OUTPUT_SQL = "DELETE FROM alchemy_stack_output WHERE stack = ? AND stage = ?";
+const LIST_RESOURCES_SQL = "SELECT fqn FROM alchemy_resource_state WHERE stack = ? AND stage = ? ORDER BY fqn";
+const SELECT_STACK_OUTPUT_SQL = "SELECT data FROM alchemy_stack_output WHERE stack = ? AND stage = ?";
 const UPSERT_RESOURCE_STATE_SQL = [
   "INSERT INTO alchemy_resource_state (stack, stage, fqn, status, data, updated_at)",
   "VALUES (?, ?, ?, ?, ?, ?)",
@@ -176,7 +185,8 @@ function nonEmptyEnv(env: Readonly<Record<string, string>>, key: string): Option
 
 function extractErrors(rawText: string): ReadonlyArray<typeof D1ErrorEntrySchema.Type> {
   const maybeEnvelope = Schema.decodeUnknownOption(Schema.fromJsonString(D1ErrorEnvelopeSchema))(rawText);
-  return Option.getOrElse(Option.flatMap(maybeEnvelope, (envelope) => Option.flatten(envelope.errors)), () => []);
+  const maybeErrors = Option.flatMap(maybeEnvelope, (envelope) => Option.flatten(envelope.errors));
+  return Option.getOrElse(maybeErrors, () => []);
 }
 
 function formatD1ErrorDetail(rawText: string, status: number): string {
@@ -294,21 +304,17 @@ export function makeCloudflareD1StateService(
           return yield* Effect.fail(stateError(`Cloudflare D1 state store requires ${CLOUDFLARE_API_TOKEN_ENV}.`));
         }
 
-        const databaseName = Option.getOrElse(
-          Option.orElse(nonEmpty(options.maybeDatabaseName), () => nonEmptyEnv(env, JIVE_ALCHEMY_STATE_D1_NAME_ENV)),
-          () => DEFAULT_D1_STATE_DATABASE_NAME,
-        );
+        const maybeConfiguredName = Option.orElse(nonEmpty(options.maybeDatabaseName), () => nonEmptyEnv(env, JIVE_ALCHEMY_STATE_D1_NAME_ENV));
+        const databaseName = Option.getOrElse(maybeConfiguredName, () => DEFAULT_D1_STATE_DATABASE_NAME);
         if (!D1_DATABASE_NAME_PATTERN.test(databaseName)) {
-          return yield* Effect.fail(
-            stateError(`Invalid Cloudflare D1 state database name "${databaseName}": expected 1-63 alphanumeric, hyphen, or underscore characters.`),
-          );
+          const msg = `Invalid Cloudflare D1 state database name "${databaseName}": expected 1-63 alphanumeric, hyphen, or underscore characters.`;
+          return yield* Effect.fail(stateError(msg));
         }
 
         const maybeDatabaseId = Option.orElse(nonEmpty(options.maybeDatabaseId), () => nonEmptyEnv(env, JIVE_ALCHEMY_STATE_D1_ID_ENV));
         if (Option.isSome(maybeDatabaseId) && !D1_DATABASE_ID_PATTERN.test(maybeDatabaseId.value)) {
-          return yield* Effect.fail(
-            stateError(`Invalid Cloudflare D1 state database ID "${maybeDatabaseId.value}": expected alphanumeric characters and hyphens only.`),
-          );
+          const msg = `Invalid Cloudflare D1 state database ID "${maybeDatabaseId.value}": expected alphanumeric characters and hyphens only.`;
+          return yield* Effect.fail(stateError(msg));
         }
 
         return { accountId: maybeAccountId.value, apiToken: maybeApiToken.value, databaseName, maybeDatabaseId };
@@ -358,7 +364,8 @@ export function makeCloudflareD1StateService(
             }
             if (options.now() >= deadline || options.now() + options.retryIntervalMs > deadline) {
               const detail = formatD1ErrorDetail(response.text, response.status);
-              return yield* Effect.fail(stateError(`Cloudflare D1 state store failed while ${input.doing} (${detail}).`, Option.some(response.status)));
+              const msg = `Cloudflare D1 state store failed while ${input.doing} (${detail}).`;
+              return yield* Effect.fail(stateError(msg, Option.some(response.status)));
             }
           } else if (options.now() >= deadline || options.now() + options.retryIntervalMs > deadline) {
             return yield* Effect.fail(stateError(`Cloudflare D1 state store network error while ${input.doing}: ${attempt.failure}`));
@@ -385,7 +392,8 @@ export function makeCloudflareD1StateService(
           });
           if (response.status < 200 || response.status >= 300) {
             const detail = formatD1ErrorDetail(response.text, response.status);
-            return yield* Effect.fail(stateError(`Cloudflare D1 state store could not list databases (${detail}).`, Option.some(response.status)));
+            const msg = `Cloudflare D1 state store could not list databases (${detail}).`;
+            return yield* Effect.fail(stateError(msg, Option.some(response.status)));
           }
           const decoded = yield* pipe(
             Schema.decodeUnknownEffect(Schema.fromJsonString(D1ListResponseSchema))(response.text),
@@ -393,14 +401,16 @@ export function makeCloudflareD1StateService(
           );
           if (!decoded.success) {
             const detail = formatD1ErrorDetail(response.text, response.status);
-            return yield* Effect.fail(stateError(`Cloudflare D1 state store list call returned success=false (${detail}).`, Option.some(response.status)));
+            const msg = `Cloudflare D1 state store list call returned success=false (${detail}).`;
+            return yield* Effect.fail(stateError(msg, Option.some(response.status)));
           }
           const databases = Option.getOrElse(Option.flatten(decoded.result), () => []);
           const maybeExact = Arr.findFirst(databases, (db) => db.name === input.databaseName);
           if (Option.isSome(maybeExact)) {
             return Option.some(maybeExact.value.uuid);
           }
-          const totalPages = Option.getOrElse(Option.flatMap(Option.flatten(decoded.result_info), (info) => info.total_pages), () => 1);
+          const maybeTotalPages = Option.flatMap(Option.flatten(decoded.result_info), (info) => info.total_pages);
+          const totalPages = Option.getOrElse(maybeTotalPages, () => 1);
           if (page >= totalPages) {
             return Option.none();
           }
@@ -427,7 +437,8 @@ export function makeCloudflareD1StateService(
         });
         if (response.status < 200 || response.status >= 300) {
           const detail = formatD1ErrorDetail(response.text, response.status);
-          return yield* Effect.fail(stateError(`Cloudflare D1 state store query failed while ${input.doing} (${detail}).`, Option.some(response.status)));
+          const msg = `Cloudflare D1 state store query failed while ${input.doing} (${detail}).`;
+          return yield* Effect.fail(stateError(msg, Option.some(response.status)));
         }
         const decoded = yield* pipe(
           Schema.decodeUnknownEffect(Schema.fromJsonString(D1QueryResponseSchema))(response.text),
@@ -435,9 +446,8 @@ export function makeCloudflareD1StateService(
         );
         if (!decoded.success) {
           const detail = formatD1ErrorDetail(response.text, response.status);
-          return yield* Effect.fail(
-            stateError(`Cloudflare D1 state store query returned success=false while ${input.doing} (${detail}).`, Option.some(response.status)),
-          );
+          const msg = `Cloudflare D1 state store query returned success=false while ${input.doing} (${detail}).`;
+          return yield* Effect.fail(stateError(msg, Option.some(response.status)));
         }
         const statements = Option.getOrElse(Option.flatten(decoded.result), () => []);
         const maybeFirst = Arr.head(statements);
@@ -445,7 +455,8 @@ export function makeCloudflareD1StateService(
           return [];
         }
         if (Option.contains(maybeFirst.value.success, false)) {
-          return yield* Effect.fail(stateError(`Cloudflare D1 state store statement failed while ${input.doing}.`, Option.some(response.status)));
+          const msg = `Cloudflare D1 state store statement failed while ${input.doing}.`;
+          return yield* Effect.fail(stateError(msg, Option.some(response.status)));
         }
         return Option.getOrElse(Option.flatten(maybeFirst.value.results), () => []);
       });
@@ -478,9 +489,8 @@ export function makeCloudflareD1StateService(
             databaseId = maybeRaced.value;
           } else if (createResponse.status < 200 || createResponse.status >= 300) {
             const detail = formatD1ErrorDetail(createResponse.text, createResponse.status);
-            return yield* Effect.fail(
-              stateError(`Cloudflare D1 state store could not create database "${config.databaseName}" (${detail}).`, Option.some(createResponse.status)),
-            );
+            const msg = `Cloudflare D1 state store could not create database "${config.databaseName}" (${detail}).`;
+            return yield* Effect.fail(stateError(msg, Option.some(createResponse.status)));
           } else {
             const decoded = yield* pipe(
               Schema.decodeUnknownEffect(Schema.fromJsonString(D1CreateResponseSchema))(createResponse.text),
@@ -489,9 +499,8 @@ export function makeCloudflareD1StateService(
             const maybeCreated = Option.flatten(decoded.result);
             if (!decoded.success || Option.isNone(maybeCreated)) {
               const detail = formatD1ErrorDetail(createResponse.text, createResponse.status);
-              return yield* Effect.fail(
-                stateError(`Cloudflare D1 state store could not create database "${config.databaseName}" (${detail}).`, Option.some(createResponse.status)),
-              );
+              const msg = `Cloudflare D1 state store could not create database "${config.databaseName}" (${detail}).`;
+              return yield* Effect.fail(stateError(msg, Option.some(createResponse.status)));
             }
             databaseId = maybeCreated.value.uuid;
           }
@@ -530,46 +539,56 @@ export function makeCloudflareD1StateService(
         return yield* executeQuery({ ...connection, sql, params, doing });
       });
 
+    const getMaybe = (request: {
+      readonly stack: string;
+      readonly stage: string;
+      readonly fqn: string;
+    }): Effect.Effect<Option.Option<AlchemyState.PersistedState>, AlchemyState.StateStoreError> =>
+      Effect.gen(function* () {
+        const rows = yield* query(SELECT_RESOURCE_SQL, [request.stack, request.stage, request.fqn], `reading resource "${request.fqn}"`);
+        const maybeData = Option.flatMap(Arr.head(rows), (row) => readRowString(row, "data"));
+        if (Option.isNone(maybeData)) {
+          return Option.none<AlchemyState.PersistedState>();
+        }
+        const decoded = yield* decodeStatePayload(maybeData.value, `resource "${request.fqn}"`);
+        if (!isPersistedState(decoded)) {
+          return yield* Effect.fail(stateError(`Cloudflare D1 state store row for "${request.fqn}" is not a valid persisted Alchemy state.`));
+        }
+        return Option.some(decoded);
+      });
+
+    const getOutputMaybe = (request: {
+      readonly stack: string;
+      readonly stage: string;
+    }): Effect.Effect<Option.Option<unknown>, AlchemyState.StateStoreError> =>
+      Effect.gen(function* () {
+        const scope = `${request.stack}/${request.stage}`;
+        const rows = yield* query(SELECT_STACK_OUTPUT_SQL, [request.stack, request.stage], `reading stack output for "${scope}"`);
+        const maybeData = Option.flatMap(Arr.head(rows), (row) => readRowString(row, "data"));
+        if (Option.isNone(maybeData)) {
+          return Option.none<unknown>();
+        }
+        return Option.some(yield* decodeStatePayload(maybeData.value, `stack output "${scope}"`));
+      });
+
     const service: AlchemyState.StateService = {
       id: "cloudflare-d1",
       getVersion: () => Effect.succeed(AlchemyState.STATE_STORE_VERSION),
       listStacks: () =>
-        pipe(
-          query(LIST_STACKS_SQL, [], "listing stacks"),
-          Effect.map((rows) => Arr.getSomes(rows.map((row) => readRowString(row, "stack")))),
-        ),
+        Effect.gen(function* () {
+          const rows = yield* query(LIST_STACKS_SQL, [], "listing stacks");
+          return Arr.getSomes(rows.map((row) => readRowString(row, "stack")));
+        }),
       listStages: (stack: string) =>
-        pipe(
-          query(LIST_STAGES_SQL, [stack, stack], `listing stages for stack "${stack}"`),
-          Effect.map((rows) => Arr.getSomes(rows.map((row) => readRowString(row, "stage")))),
-        ),
-      get: (request) =>
-        pipe(
-          Effect.gen(function* () {
-            const rows = yield* query(
-              "SELECT data FROM alchemy_resource_state WHERE stack = ? AND stage = ? AND fqn = ?",
-              [request.stack, request.stage, request.fqn],
-              `reading resource "${request.fqn}"`,
-            );
-            const maybeData = Option.flatMap(Arr.head(rows), (row) => readRowString(row, "data"));
-            if (Option.isNone(maybeData)) {
-              return Option.none<AlchemyState.PersistedState>();
-            }
-            const decoded = yield* decodeStatePayload(maybeData.value, `resource "${request.fqn}"`);
-            if (!isPersistedState(decoded)) {
-              return yield* Effect.fail(stateError(`Cloudflare D1 state store row for "${request.fqn}" is not a valid persisted Alchemy state.`));
-            }
-            return Option.some(decoded);
-          }),
-          Effect.map(Option.getOrUndefined),
-        ),
+        Effect.gen(function* () {
+          const rows = yield* query(LIST_STAGES_SQL, [stack, stack], `listing stages for stack "${stack}"`);
+          return Arr.getSomes(rows.map((row) => readRowString(row, "stage")));
+        }),
+      get: (request) => Effect.map(getMaybe(request), Option.getOrUndefined),
       getReplacedResources: (request) =>
         Effect.gen(function* () {
-          const rows = yield* query(
-            "SELECT data FROM alchemy_resource_state WHERE stack = ? AND stage = ? AND status = 'replaced' ORDER BY fqn",
-            [request.stack, request.stage],
-            `listing replaced resources for "${request.stack}/${request.stage}"`,
-          );
+          const scope = `${request.stack}/${request.stage}`;
+          const rows = yield* query(SELECT_REPLACED_SQL, [request.stack, request.stage], `listing replaced resources for "${scope}"`);
           const replaced: Array<AlchemyState.ReplacedResourceState> = [];
           for (const row of rows) {
             const maybeData = readRowString(row, "data");
@@ -588,82 +607,43 @@ export function makeCloudflareD1StateService(
           if (Option.isNone(maybeSerialized)) {
             return yield* Effect.fail(stateError(`Cloudflare D1 state store could not serialize resource "${request.fqn}".`));
           }
-          yield* query(
-            UPSERT_RESOURCE_STATE_SQL,
-            [request.stack, request.stage, request.fqn, request.value.status, maybeSerialized.value, options.now()],
-            `writing resource "${request.fqn}"`,
-          );
+          const params: ReadonlyArray<D1SqlParam> = [request.stack, request.stage, request.fqn, request.value.status, maybeSerialized.value, options.now()];
+          yield* query(UPSERT_RESOURCE_STATE_SQL, params, `writing resource "${request.fqn}"`);
           return request.value;
         }),
       delete: (request) =>
-        pipe(
-          query(
-            "DELETE FROM alchemy_resource_state WHERE stack = ? AND stage = ? AND fqn = ?",
-            [request.stack, request.stage, request.fqn],
-            `deleting resource "${request.fqn}"`,
-          ),
-          Effect.asVoid,
-        ),
+        Effect.gen(function* () {
+          yield* query(DELETE_RESOURCE_SQL, [request.stack, request.stage, request.fqn], `deleting resource "${request.fqn}"`);
+        }),
       deleteStack: (request) =>
         Effect.gen(function* () {
           const maybeStage = Option.fromUndefinedOr(request.stage);
           if (Option.isNone(maybeStage)) {
-            yield* query("DELETE FROM alchemy_resource_state WHERE stack = ?", [request.stack], `deleting resources for stack "${request.stack}"`);
-            yield* query("DELETE FROM alchemy_stack_output WHERE stack = ?", [request.stack], `deleting outputs for stack "${request.stack}"`);
+            yield* query(DELETE_STACK_RESOURCES_SQL, [request.stack], `deleting resources for stack "${request.stack}"`);
+            yield* query(DELETE_STACK_OUTPUTS_SQL, [request.stack], `deleting outputs for stack "${request.stack}"`);
           } else {
-            yield* query(
-              "DELETE FROM alchemy_resource_state WHERE stack = ? AND stage = ?",
-              [request.stack, maybeStage.value],
-              `deleting resources for "${request.stack}/${maybeStage.value}"`,
-            );
-            yield* query(
-              "DELETE FROM alchemy_stack_output WHERE stack = ? AND stage = ?",
-              [request.stack, maybeStage.value],
-              `deleting output for "${request.stack}/${maybeStage.value}"`,
-            );
+            const scope = `${request.stack}/${maybeStage.value}`;
+            yield* query(DELETE_STAGE_RESOURCES_SQL, [request.stack, maybeStage.value], `deleting resources for "${scope}"`);
+            yield* query(DELETE_STAGE_OUTPUT_SQL, [request.stack, maybeStage.value], `deleting output for "${scope}"`);
           }
         }),
       list: (request) =>
-        pipe(
-          query(
-            "SELECT fqn FROM alchemy_resource_state WHERE stack = ? AND stage = ? ORDER BY fqn",
-            [request.stack, request.stage],
-            `listing resources for "${request.stack}/${request.stage}"`,
-          ),
-          Effect.map((rows) => Arr.getSomes(rows.map((row) => readRowString(row, "fqn")))),
-        ),
-      getOutput: (request) =>
-        pipe(
-          Effect.gen(function* () {
-            const rows = yield* query(
-              "SELECT data FROM alchemy_stack_output WHERE stack = ? AND stage = ?",
-              [request.stack, request.stage],
-              `reading stack output for "${request.stack}/${request.stage}"`,
-            );
-            const maybeData = Option.flatMap(Arr.head(rows), (row) => readRowString(row, "data"));
-            if (Option.isNone(maybeData)) {
-              return Option.none<unknown>();
-            }
-            return Option.some(yield* decodeStatePayload(maybeData.value, `stack output "${request.stack}/${request.stage}"`));
-          }),
-          Effect.map(Option.getOrUndefined),
-        ),
+        Effect.gen(function* () {
+          const scope = `${request.stack}/${request.stage}`;
+          const rows = yield* query(LIST_RESOURCES_SQL, [request.stack, request.stage], `listing resources for "${scope}"`);
+          return Arr.getSomes(rows.map((row) => readRowString(row, "fqn")));
+        }),
+      getOutput: (request) => Effect.map(getOutputMaybe(request), Option.getOrUndefined),
       setOutput: (request) =>
         Effect.gen(function* () {
-          const maybeSerialized = yield* encodeStatePayload(request.value, `stack output "${request.stack}/${request.stage}"`);
+          const scope = `${request.stack}/${request.stage}`;
+          const maybeSerialized = yield* encodeStatePayload(request.value, `stack output "${scope}"`);
           if (Option.isNone(maybeSerialized)) {
-            yield* query(
-              "DELETE FROM alchemy_stack_output WHERE stack = ? AND stage = ?",
-              [request.stack, request.stage],
-              `clearing stack output for "${request.stack}/${request.stage}"`,
-            );
+            yield* query(DELETE_STAGE_OUTPUT_SQL, [request.stack, request.stage], `clearing stack output for "${scope}"`);
             return request.value;
           }
-          yield* query(
-            UPSERT_STACK_OUTPUT_SQL,
-            [request.stack, request.stage, maybeSerialized.value, options.now()],
-            `writing stack output for "${request.stack}/${request.stage}"`,
-          );
+          const params: ReadonlyArray<D1SqlParam> = [request.stack, request.stage, maybeSerialized.value, options.now()];
+          yield* query(UPSERT_STACK_OUTPUT_SQL, params, `writing stack output for "${scope}"`);
           return request.value;
         }),
     };

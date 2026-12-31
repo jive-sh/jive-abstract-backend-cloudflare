@@ -38,7 +38,8 @@ interface FakeD1Harness {
 }
 
 function readInitBodyString(init: RequestInit): string {
-  return Option.getOrElse(Option.filter(Option.fromNullishOr(init.body), (body): body is string => typeof body === "string"), () => "");
+  const maybeBody = Option.filter(Option.fromNullishOr(init.body), (body): body is string => typeof body === "string");
+  return Option.getOrElse(maybeBody, () => "");
 }
 
 function createFakeD1Harness(): FakeD1Harness {
@@ -108,7 +109,8 @@ function createFakeD1Harness(): FakeD1Harness {
         });
       }
 
-      const maybeQueryMatch = Option.fromNullOr(new RegExp(`^/client/v4/accounts/${ACCOUNT_ID}/d1/database/([a-z0-9-]+)/query$`, "i").exec(url.pathname));
+      const queryPattern = new RegExp(`^/client/v4/accounts/${ACCOUNT_ID}/d1/database/([a-z0-9-]+)/query$`, "i");
+      const maybeQueryMatch = Option.fromNullOr(queryPattern.exec(url.pathname));
       if (method === "POST" && Option.isSome(maybeQueryMatch)) {
         const uuid = Option.getOrElse(Option.fromUndefinedOr(maybeQueryMatch.value[1]), () => "");
         const maybeEntry = Option.fromUndefinedOr(databases.get(uuid));
@@ -246,12 +248,14 @@ describe("Cloudflare D1 Alchemy state store", () => {
 
       // Delete one resource and verify removal.
       await Effect.runPromise(service.delete({ stack: "jive-edge", stage: "prod", fqn: "EdgeDb" }));
-      expect(Option.fromUndefinedOr(await Effect.runPromise(service.get({ stack: "jive-edge", stage: "prod", fqn: "EdgeDb" })))).toEqual(Option.none());
+      const maybeDeleted = Option.fromUndefinedOr(await Effect.runPromise(service.get({ stack: "jive-edge", stage: "prod", fqn: "EdgeDb" })));
+      expect(maybeDeleted).toEqual(Option.none());
       expect(await Effect.runPromise(service.list({ stack: "jive-edge", stage: "prod" }))).toEqual(["JiveEdge"]);
 
       // Clearing stack output with undefined removes the row.
       await Effect.runPromise(service.setOutput({ stack: "jive-edge", stage: "prod", ...NO_VALUE }));
-      expect(Option.fromUndefinedOr(await Effect.runPromise(service.getOutput({ stack: "jive-edge", stage: "prod" })))).toEqual(Option.none());
+      const maybeClearedOutput = Option.fromUndefinedOr(await Effect.runPromise(service.getOutput({ stack: "jive-edge", stage: "prod" })));
+      expect(maybeClearedOutput).toEqual(Option.none());
 
       // Deleting one stage leaves other stages intact; deleting the whole stack removes all stages.
       await Effect.runPromise(service.deleteStack({ stack: "jive-edge", stage: "prod" }));
