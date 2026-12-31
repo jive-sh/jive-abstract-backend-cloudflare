@@ -222,7 +222,7 @@ function isAlreadyExistsResponse(response: D1HttpResponse): boolean {
 }
 
 function isRetryableStatus(status: number): boolean {
-  return status === 403 || status === 429 || status >= 500;
+  return status === 401 || status === 403 || status === 429 || status >= 500;
 }
 
 function isResourceStateShape(value: unknown): value is AlchemyState.ResourceState {

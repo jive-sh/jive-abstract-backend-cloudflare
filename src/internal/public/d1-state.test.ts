@@ -72,7 +72,7 @@ function createFakeD1Harness(): FakeD1Harness {
       if (Option.isSome(maybeNextFail)) {
         const nextFail = maybeNextFail.value;
         return Response.json(
-          { success: false, errors: [{ code: nextFail === 403 ? 10000 : 9999, message: `Injected HTTP ${nextFail}` }] },
+          { success: false, errors: [{ code: nextFail === 401 || nextFail === 403 ? 10000 : 9999, message: `Injected HTTP ${nextFail}` }] },
           { status: nextFail },
         );
       }
@@ -271,13 +271,13 @@ describe("Cloudflare D1 Alchemy state store", () => {
     }
   });
 
-  test("retries transient HTTP 403 OIDC propagation and 503 responses and recovers from concurrent 409 database creation", async () => {
+  test("retries transient HTTP 401/403 OIDC propagation and 503 responses and recovers from concurrent 409 database creation", async () => {
     const harness = createFakeD1Harness();
     let nowMs = 1_700_000_000_000;
     let sleepCount = 0;
     try {
-      // Simulate fresh Jive OIDC token propagation delay (403 x2) and transient 503 before D1 accepts it.
-      harness.failNextWithStatuses = [403, 403, 503];
+      // Simulate fresh Jive OIDC token propagation delay (401 + 403) and transient 503 before D1 accepts it.
+      harness.failNextWithStatuses = [401, 403, 503];
       // Simulate a concurrent CI run creating the database right before our POST lands.
       harness.onBeforeCreate = (name) => {
         const racedUuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
