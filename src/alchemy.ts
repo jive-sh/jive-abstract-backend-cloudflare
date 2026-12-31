@@ -4,6 +4,16 @@ import type * as AlchemyState from "alchemy/State";
 import { type Config, Effect, type Layer, Option, Predicate, Record } from "effect";
 import { currentEnvironment } from "jive-abstract-library";
 import { pathToFileURL } from "node:url";
+import { hasEnvironmentCloudflareCredentials } from "./internal/public/credentials";
+import {
+  DEFAULT_CLOUDFLARE_D1_STATE_OPTIONS,
+  DEFAULT_D1_STATE_DATABASE_NAME,
+  JIVE_ALCHEMY_STATE_D1_ID_ENV,
+  JIVE_ALCHEMY_STATE_D1_NAME_ENV,
+  cloudflareD1State,
+  makeCloudflareD1StateService,
+  type CloudflareD1StateOptions,
+} from "./internal/public/d1-state";
 import { JIVE_ALCHEMY_OFFLINE_STATE_ENV } from "./internal/public/manifest";
 import {
   CLOUDFLARE_VIRTUAL_MODULE_PREFIX,
@@ -13,7 +23,16 @@ import {
   type DiscoveredWorker,
 } from "./internal/public/workers";
 
-export { JIVE_ALCHEMY_OFFLINE_STATE_ENV };
+export {
+  DEFAULT_CLOUDFLARE_D1_STATE_OPTIONS,
+  DEFAULT_D1_STATE_DATABASE_NAME,
+  JIVE_ALCHEMY_OFFLINE_STATE_ENV,
+  JIVE_ALCHEMY_STATE_D1_ID_ENV,
+  JIVE_ALCHEMY_STATE_D1_NAME_ENV,
+  cloudflareD1State,
+  makeCloudflareD1StateService,
+  type CloudflareD1StateOptions,
+};
 
 /** A Cloudflare Worker Effect produced by `Cloudflare.Worker(...)` or `class X extends Cloudflare.Worker<X>()(...) {}`. */
 export type CloudflareWorkerEffect = Effect.Effect<Cloudflare.Worker, never, Cloudflare.Providers> & {
@@ -121,7 +140,9 @@ function isCloudflareVirtualModuleImportError(cause: unknown): boolean {
  * Resolves the Alchemy state store layer for a Cloudflare backend stack:
  * 1. Explicit `maybeState` override when provided.
  * 2. `Alchemy.inMemoryState()` when `JIVE_ALCHEMY_OFFLINE_STATE=1` (used during credential-free CI build verification).
- * 3. `Cloudflare.state(...)` otherwise.
+ * 3. `Cloudflare.state(stateOptions)` when explicit `maybeStateOptions` are provided.
+ * 4. `cloudflareD1State(...)` when `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` are set (CI / OIDC deploys using only `D1 Write`, no Secrets Store).
+ * 5. `Cloudflare.state()` otherwise (local interactive OAuth profile).
  */
 export function resolveBackendStateLayer(
   maybeState: Option.Option<Layer.Layer<AlchemyState.State, never, Alchemy.StackServices>>,
@@ -134,10 +155,16 @@ export function resolveBackendStateLayer(
   if (Option.contains(Record.get(environment, JIVE_ALCHEMY_OFFLINE_STATE_ENV), "1")) {
     return Alchemy.inMemoryState();
   }
-  return Option.match(maybeStateOptions, {
-    onNone: () => Cloudflare.state(),
-    onSome: (stateOptions) => Cloudflare.state(stateOptions),
-  });
+  if (Option.isSome(maybeStateOptions)) {
+    return Cloudflare.state(maybeStateOptions.value);
+  }
+  if (hasEnvironmentCloudflareCredentials(environment)) {
+    return cloudflareD1State({
+      ...DEFAULT_CLOUDFLARE_D1_STATE_OPTIONS,
+      maybeEnvironment: Option.some(environment),
+    });
+  }
+  return Cloudflare.state();
 }
 
 /**

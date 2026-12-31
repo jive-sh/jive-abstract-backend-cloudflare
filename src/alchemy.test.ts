@@ -27,7 +27,7 @@ describe("Alchemy Cloudflare stack boilerplate helpers", () => {
     expect(isCloudflareWorkerEffect(Effect.succeed("not a worker"))).toBe(false);
   });
 
-  test("resolveBackendStateLayer switches to inMemoryState when JIVE_ALCHEMY_OFFLINE_STATE=1", () => {
+  test("resolveBackendStateLayer switches between explicit, offline inMemory, explicit Cloudflare.state, and D1 state for env credentials", () => {
     const explicit = Alchemy.inMemoryState();
     expect(resolveBackendStateLayer(Option.some(explicit), Option.none(), {})).toBe(explicit);
 
@@ -36,6 +36,12 @@ describe("Alchemy Cloudflare stack boilerplate helpers", () => {
 
     const liveLayer = resolveBackendStateLayer(Option.none(), Option.some({ workerName: "custom-state" }), {});
     expect(liveLayer).toBeDefined();
+
+    const d1Layer = resolveBackendStateLayer(Option.none(), Option.none(), {
+      CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+      CLOUDFLARE_API_TOKEN: "test-token",
+    });
+    expect(d1Layer).toBeDefined();
   });
 
   test("defineCloudflareBackend discovers and registers Effect-native and plain fetch Workers in an Alchemy plan", async () => {
