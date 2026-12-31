@@ -200,9 +200,8 @@ describe("jive-backend-cloudflare CLI CI/CD hooks", () => {
       expect(existsSync(join(dir, "dist", BUILD_MANIFEST_FILE))).toBe(true);
       expect(existsSync(join(dir, "package.schema.json"))).toBe(true);
       expect(readFileSync(join(dir, "package.schema.json"), "utf8")).toContain('"cloudflare"');
-      await Effect.runPromise(
-        auditPackageManifest({ rootDir: dir, schema: PackageJsonSchema, maybeJsonSchema: Option.none() }).pipe(Effect.provide(BunFileSystem.layer)),
-      );
+      const manifestCheck = auditPackageManifest({ rootDir: dir, schema: PackageJsonSchema, maybeJsonSchema: Option.none() });
+      await Effect.runPromise(Effect.provide(manifestCheck, BunFileSystem.layer));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -244,7 +243,8 @@ describe("jive-backend-cloudflare CLI CI/CD hooks", () => {
       linkTemplateNodeModules(dir);
 
       const gitInit = Bun.spawnSync(["git", "init", "--quiet", "."], { cwd: dir, stdout: "pipe", stderr: "pipe" });
-      expect(Option.getOrElse(Option.fromNullOr(gitInit.exitCode), () => -1)).toBe(0);
+      const gitExitCode = Option.getOrElse(Option.fromNullOr(gitInit.exitCode), () => -1);
+      expect(gitExitCode).toBe(0);
 
       const cleanEnv = Record.remove(Record.remove(currentEnvironment(), "CLOUDFLARE_API_TOKEN"), "CLOUDFLARE_ACCOUNT_ID");
       const built = Bun.spawnSync(["bun", CLI_ENTRYPOINT, "cicd", "build"], {
@@ -253,8 +253,9 @@ describe("jive-backend-cloudflare CLI CI/CD hooks", () => {
         stdout: "pipe",
         stderr: "pipe",
       });
+      const buildExitCode = Option.getOrElse(Option.fromNullOr(built.exitCode), () => -1);
       const buildOutput = `${new TextDecoder().decode(built.stdout)}\n${new TextDecoder().decode(built.stderr)}`.trim();
-      expect(Option.getOrElse(Option.fromNullOr(built.exitCode), () => -1), buildOutput).toBe(0);
+      expect(buildExitCode, buildOutput).toBe(0);
 
       const passed = runCli(["cicd", "audit", "--all"], dir);
       expect(passed.exitCode, `${passed.stdout}\n${passed.stderr}`).toBe(0);
