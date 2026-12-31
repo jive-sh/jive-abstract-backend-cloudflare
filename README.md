@@ -38,15 +38,16 @@ export default createCloudflareStack(
 );
 ```
 
-## CI/CD Hooks (`jive-backend-cloudflare cicd <hook>`)
+## CI/CD Hooks & CLI (`jive-backend-cloudflare`)
 
-- **`build-plan`**: Validates `package.json` (`jive.cloudflare` included) and prints the Jive `BuildPlan` JSON.
-- **`build`**: Discovers and validates `src/workers/*.ts` and `alchemy.run.ts`, runs Alchemy verification/plan (live `alchemy plan --no-input` when Cloudflare credentials are present, or credential-free offline Alchemy stack evaluation and local plan in CI), and writes `dist/alchemy-build.json`.
-- **`audit`**: Runs `jive-abstract-library`'s full audit (`tsc --noEmit`, `bun test`, `renovate.json`, `bun lint`, `bun fmt`, and typed lint rules), validates `alchemy.run.ts` + `src/workers/*.ts` conventions, and rejects hardcoded plaintext secrets.
-- **`deploy-plan`**: Computes the Jive `UnifiedDeployPlan` (or legacy `DeployPlan` when `JIVE_DEPLOY_ENVIRONMENT` is set) from `jive.cloudflare` configuration.
-- **`upload-artifacts`**: Verifies `dist/` and `dist/alchemy-build.json` before deployment.
-- **`deploy`**: Resolves Cloudflare credentials (`CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` or short-lived tokens issued via Jive OIDC `/ci/connectors/issue`) and runs `alchemy deploy --yes --no-input --stage <stage>` under Bun.
+- **`cicd build-plan`**: Validates `package.json` (`jive.cloudflare` included) and prints the Jive `BuildPlan` JSON.
+- **`cicd build`**: Validates `package.json` and writes `package.schema.json` via `jive-abstract-library`'s `buildPackageManifest`, discovers and validates `src/workers/*.ts` and `alchemy.run.ts`, runs Alchemy verification/plan (live `alchemy plan --no-input` when Cloudflare credentials are present, or credential-free offline Alchemy stack evaluation and local plan in CI), and writes `dist/alchemy-build.json`.
+- **`cicd audit`**: Built with `jive-abstract-library`'s `defineAuditCommand` (supporting `--all` / `JIVE_AUDIT_FULL=1`). Validates `package.json` (including exact `"$schema": "./package.schema.json"`) and `package.schema.json` freshness via `auditPackageManifest`, delegates to `jive-abstract-library`'s audit (`tsc --noEmit`, affected `bun test`, `renovate.json`, `bun lint`, `bun fmt`, and typed lint rules), and runs `backendAuditPhase` (`auditBackend`) to validate `alchemy.run.ts` + `src/workers/*.ts` conventions and reject hardcoded plaintext secrets.
+- **`cicd deploy-plan`**: Computes the Jive `UnifiedDeployPlan` (or legacy `DeployPlan` when `JIVE_DEPLOY_ENVIRONMENT` is set) from `jive.cloudflare` configuration.
+- **`cicd upload-artifacts`**: Verifies `dist/` and `dist/alchemy-build.json` before deployment.
+- **`cicd deploy`**: Resolves Cloudflare credentials (`CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` or short-lived tokens issued via Jive OIDC `/ci/connectors/issue`) and runs `alchemy deploy --yes --no-input --stage <stage>` under Bun.
+- **`dev`**: Watches the package and keeps `package.schema.json` up to date while editing (`jive-backend-cloudflare dev`).
 
 ## Library Exports
 
-`jive-abstract-backend-cloudflare` exports Alchemy stack helpers (`defineCloudflareBackend`, `createCloudflareStack`, `registerDiscoveredWorkers`, `resolveBackendStateLayer`), `src/workers/*.ts` discovery & validation, plaintext secret auditing, CI/CD plan computation, Cloudflare credential resolution, and build/deploy orchestration.
+`jive-abstract-backend-cloudflare` exports Alchemy stack helpers (`defineCloudflareBackend`, `createCloudflareStack`, `registerDiscoveredWorkers`, `resolveBackendStateLayer`), `src/workers/*.ts` discovery & validation, plaintext secret auditing, `backendAuditPhase`, CI/CD plan computation, Cloudflare credential resolution, and build/deploy orchestration.

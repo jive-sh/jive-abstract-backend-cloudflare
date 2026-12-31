@@ -108,6 +108,8 @@ export {
   type WaitForD1AccessInput,
 } from "./internal/public/credentials";
 
+export { backendAuditPhase } from "./internal/commands/cicd/audit";
+
 export {
   BUILD_MANIFEST_FILE,
   DEFAULT_DEPLOY_RUNTIME,

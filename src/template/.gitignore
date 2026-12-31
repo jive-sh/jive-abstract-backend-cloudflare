@@ -1,4 +1,5 @@
 node_modules
 dist
+package.schema.json
 .alchemy
 .DS_Store
