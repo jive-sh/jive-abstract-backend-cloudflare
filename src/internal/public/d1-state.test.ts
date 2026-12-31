@@ -15,6 +15,9 @@ import {
 const ACCOUNT_ID = "0123456789abcdef0123456789abcdef";
 const API_TOKEN = "cf-secret-deploy-token-do-not-leak";
 
+const NO_NAMESPACE = Schema.encodeSync(Schema.Struct({ namespace: Schema.OptionFromUndefinedOr(Schema.Never) }))({ namespace: Option.none() });
+const NO_VALUE = Schema.encodeSync(Schema.Struct({ value: Schema.OptionFromUndefinedOr(Schema.Never) }))({ value: Option.none() });
+
 const CreateBodySchema = Schema.Struct({
   name: Schema.NonEmptyString,
 });
@@ -32,6 +35,10 @@ interface FakeD1Harness {
   failNextWithStatuses: Array<number>;
   conflictOnNextCreate: boolean;
   onBeforeCreate: (name: string) => void;
+}
+
+function readInitBodyString(init: RequestInit): string {
+  return Option.getOrElse(Option.filter(Option.fromNullishOr(init.body), (body): body is string => typeof body === "string"), () => "");
 }
 
 function createFakeD1Harness(): FakeD1Harness {
@@ -55,8 +62,8 @@ function createFakeD1Harness(): FakeD1Harness {
       const method = Option.getOrElse(Option.fromUndefinedOr(init.method), () => "GET").toUpperCase();
       calls.push({ method, path: `${url.pathname}${url.search}` });
 
-      const headers = new Headers(init.headers);
-      if (headers.get("authorization") !== `Bearer ${API_TOKEN}`) {
+      const headers = new Headers(Option.getOrElse(Option.fromUndefinedOr(init.headers), () => ({})));
+      if (!Option.contains(Option.fromNullOr(headers.get("authorization")), `Bearer ${API_TOKEN}`)) {
         return Response.json({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }, { status: 403 });
       }
 
@@ -84,8 +91,7 @@ function createFakeD1Harness(): FakeD1Harness {
       }
 
       if (method === "POST" && url.pathname === listPath) {
-        const rawBody = typeof init.body === "string" ? init.body : "";
-        const parsed = Schema.decodeUnknownSync(Schema.fromJsonString(CreateBodySchema))(rawBody);
+        const parsed = Schema.decodeUnknownSync(Schema.fromJsonString(CreateBodySchema))(readInitBodyString(init));
         harness.onBeforeCreate(parsed.name);
         const alreadyExists = Array.from(databases.values()).some((entry) => entry.name === parsed.name);
         if (alreadyExists || harness.conflictOnNextCreate) {
@@ -102,15 +108,14 @@ function createFakeD1Harness(): FakeD1Harness {
         });
       }
 
-      const queryMatch = new RegExp(`^/client/v4/accounts/${ACCOUNT_ID}/d1/database/([a-z0-9-]+)/query$`, "i").exec(url.pathname);
-      if (method === "POST" && queryMatch !== null) {
-        const uuid = Option.getOrElse(Option.fromUndefinedOr(queryMatch[1]), () => "");
+      const maybeQueryMatch = Option.fromNullOr(new RegExp(`^/client/v4/accounts/${ACCOUNT_ID}/d1/database/([a-z0-9-]+)/query$`, "i").exec(url.pathname));
+      if (method === "POST" && Option.isSome(maybeQueryMatch)) {
+        const uuid = Option.getOrElse(Option.fromUndefinedOr(maybeQueryMatch.value[1]), () => "");
         const maybeEntry = Option.fromUndefinedOr(databases.get(uuid));
         if (Option.isNone(maybeEntry)) {
           return Response.json({ success: false, errors: [{ code: 7404, message: "Database not found" }] }, { status: 404 });
         }
-        const rawBody = typeof init.body === "string" ? init.body : "";
-        const parsed = Schema.decodeUnknownSync(Schema.fromJsonString(QueryBodySchema))(rawBody);
+        const parsed = Schema.decodeUnknownSync(Schema.fromJsonString(QueryBodySchema))(readInitBodyString(init));
         const params = Option.getOrElse(parsed.params, () => []);
         const stmt = maybeEntry.value.sqlite.query(parsed.sql);
         let rows: ReadonlyArray<unknown> = [];
@@ -137,7 +142,7 @@ function makeCreatedResource(fqn: string, extraProps: Readonly<Record<string, un
   return {
     kind: "resource",
     resourceType: "Cloudflare.Worker",
-    namespace: undefined,
+    ...NO_NAMESPACE,
     fqn,
     logicalId: fqn,
     instanceId: `inst-${fqn}`,
@@ -187,7 +192,7 @@ describe("Cloudflare D1 Alchemy state store", () => {
       const replacedState: AlchemyState.ReplacedResourceState = {
         kind: "resource",
         resourceType: "Cloudflare.D1Database",
-        namespace: undefined,
+        ...NO_NAMESPACE,
         fqn: "EdgeDb",
         logicalId: "EdgeDb",
         instanceId: "inst-EdgeDb-new",
@@ -210,13 +215,13 @@ describe("Cloudflare D1 Alchemy state store", () => {
       expect(await Effect.runPromise(service.listStages("jive-edge"))).toEqual(["prod", "staging"]);
       expect(await Effect.runPromise(service.list({ stack: "jive-edge", stage: "prod" }))).toEqual(["EdgeDb", "JiveEdge"]);
 
-      const loaded = await Effect.runPromise(service.get({ stack: "jive-edge", stage: "prod", fqn: "JiveEdge" }));
-      expect(loaded).toBeDefined();
-      if (loaded !== undefined && loaded.status === "created") {
-        const tokenProp: unknown = loaded.props["token"];
-        const timeoutProp: unknown = loaded.props["timeout"];
-        const dateProp: unknown = loaded.props["deployedAt"];
-        const bytesProp: unknown = loaded.props["digest"];
+      const maybeLoaded = Option.fromUndefinedOr(await Effect.runPromise(service.get({ stack: "jive-edge", stage: "prod", fqn: "JiveEdge" })));
+      expect(Option.isSome(maybeLoaded)).toBe(true);
+      if (Option.isSome(maybeLoaded) && maybeLoaded.value.status === "created") {
+        const tokenProp: unknown = maybeLoaded.value.props["token"];
+        const timeoutProp: unknown = maybeLoaded.value.props["timeout"];
+        const dateProp: unknown = maybeLoaded.value.props["deployedAt"];
+        const bytesProp: unknown = maybeLoaded.value.props["digest"];
         expect(Redacted.isRedacted(tokenProp)).toBe(true);
         if (Redacted.isRedacted(tokenProp)) {
           expect(Redacted.value(tokenProp)).toBe("top-secret-value");
@@ -241,12 +246,12 @@ describe("Cloudflare D1 Alchemy state store", () => {
 
       // Delete one resource and verify removal.
       await Effect.runPromise(service.delete({ stack: "jive-edge", stage: "prod", fqn: "EdgeDb" }));
-      expect(await Effect.runPromise(service.get({ stack: "jive-edge", stage: "prod", fqn: "EdgeDb" }))).toBeUndefined();
+      expect(Option.fromUndefinedOr(await Effect.runPromise(service.get({ stack: "jive-edge", stage: "prod", fqn: "EdgeDb" })))).toEqual(Option.none());
       expect(await Effect.runPromise(service.list({ stack: "jive-edge", stage: "prod" }))).toEqual(["JiveEdge"]);
 
       // Clearing stack output with undefined removes the row.
-      await Effect.runPromise(service.setOutput({ stack: "jive-edge", stage: "prod", value: undefined }));
-      expect(await Effect.runPromise(service.getOutput({ stack: "jive-edge", stage: "prod" }))).toBeUndefined();
+      await Effect.runPromise(service.setOutput({ stack: "jive-edge", stage: "prod", ...NO_VALUE }));
+      expect(Option.fromUndefinedOr(await Effect.runPromise(service.getOutput({ stack: "jive-edge", stage: "prod" })))).toEqual(Option.none());
 
       // Deleting one stage leaves other stages intact; deleting the whole stack removes all stages.
       await Effect.runPromise(service.deleteStack({ stack: "jive-edge", stage: "prod" }));

@@ -49,6 +49,26 @@ const CREATE_STACK_OUTPUT_TABLE_SQL = [
   ")",
 ].join("\n");
 
+const LIST_STACKS_SQL = "SELECT DISTINCT stack FROM alchemy_resource_state UNION SELECT DISTINCT stack FROM alchemy_stack_output ORDER BY stack";
+const LIST_STAGES_SQL = [
+  "SELECT DISTINCT stage FROM alchemy_resource_state WHERE stack = ?",
+  "UNION",
+  "SELECT DISTINCT stage FROM alchemy_stack_output WHERE stack = ?",
+  "ORDER BY stage",
+].join(" ");
+const UPSERT_RESOURCE_STATE_SQL = [
+  "INSERT INTO alchemy_resource_state (stack, stage, fqn, status, data, updated_at)",
+  "VALUES (?, ?, ?, ?, ?, ?)",
+  "ON CONFLICT (stack, stage, fqn) DO UPDATE",
+  "  SET status = excluded.status, data = excluded.data, updated_at = excluded.updated_at",
+].join("\n");
+const UPSERT_STACK_OUTPUT_SQL = [
+  "INSERT INTO alchemy_stack_output (stack, stage, data, updated_at)",
+  "VALUES (?, ?, ?, ?)",
+  "ON CONFLICT (stack, stage) DO UPDATE",
+  "  SET data = excluded.data, updated_at = excluded.updated_at",
+].join("\n");
+
 /** Configuration options for `cloudflareD1State` and `makeCloudflareD1StateService`. */
 export interface CloudflareD1StateOptions {
   readonly maybeAccountId: Option.Option<string>;
@@ -128,7 +148,7 @@ const D1ErrorEnvelopeSchema = Schema.Struct({
   errors: Schema.OptionFromOptionalKey(Schema.OptionFromNullOr(Schema.Array(D1ErrorEntrySchema))),
 });
 
-type D1SqlParam = string | number | boolean | null;
+type D1SqlParam = string | number | boolean;
 
 interface D1HttpResponse {
   readonly status: number;
@@ -142,9 +162,9 @@ function stateError(message: string, maybeStatus: Option.Option<number> = Option
   });
 }
 
-function nonEmpty(value: Option.Option<string>): Option.Option<string> {
+function nonEmpty(maybeValue: Option.Option<string>): Option.Option<string> {
   return pipe(
-    value,
+    maybeValue,
     Option.map((entry) => entry.trim()),
     Option.filter((entry) => entry.length > 0),
   );
@@ -156,10 +176,7 @@ function nonEmptyEnv(env: Readonly<Record<string, string>>, key: string): Option
 
 function extractErrors(rawText: string): ReadonlyArray<typeof D1ErrorEntrySchema.Type> {
   const maybeEnvelope = Schema.decodeUnknownOption(Schema.fromJsonString(D1ErrorEnvelopeSchema))(rawText);
-  return Option.getOrElse(
-    Option.flatMap(maybeEnvelope, (envelope) => Option.flatten(envelope.errors)),
-    () => [],
-  );
+  return Option.getOrElse(Option.flatMap(maybeEnvelope, (envelope) => Option.flatten(envelope.errors)), () => []);
 }
 
 function formatD1ErrorDetail(rawText: string, status: number): string {
@@ -185,8 +202,8 @@ function isRetryableStatus(status: number): boolean {
 
 function isResourceStateShape(value: unknown): value is AlchemyState.ResourceState {
   if (!Predicate.isObject(value)) return false;
-  const kind = value["kind"];
-  if (kind !== undefined && kind !== "resource") return false;
+  const maybeKind = Option.fromUndefinedOr(value["kind"]);
+  if (Option.isSome(maybeKind) && maybeKind.value !== "resource") return false;
   return (
     typeof value["resourceType"] === "string" &&
     typeof value["fqn"] === "string" &&
@@ -246,10 +263,6 @@ function readRowString(row: Readonly<Record<string, unknown>>, column: string): 
   return typeof value === "string" ? Option.some(value) : Option.none();
 }
 
-function statusOfPersistedState(value: AlchemyState.PersistedState): string {
-  return value.status;
-}
-
 /**
  * Builds an Alchemy `StateService` backed by a Cloudflare D1 database using Cloudflare's D1 REST API (`D1 Write`).
  *
@@ -298,12 +311,7 @@ export function makeCloudflareD1StateService(
           );
         }
 
-        return {
-          accountId: maybeAccountId.value,
-          apiToken: maybeApiToken.value,
-          databaseName,
-          maybeDatabaseId,
-        };
+        return { accountId: maybeAccountId.value, apiToken: maybeApiToken.value, databaseName, maybeDatabaseId };
       });
 
     const apiBase = options.apiBaseUrl.replace(/\/+$/, "");
@@ -322,24 +330,17 @@ export function makeCloudflareD1StateService(
         for (;;) {
           const attempt = yield* Effect.tryPromise({
             try: async (): Promise<D1HttpResponse> => {
+              const headers = {
+                Authorization: `Bearer ${input.apiToken}`,
+                "Content-Type": "application/json",
+              };
               const init: RequestInit = Option.match(input.maybeBody, {
-                onNone: () => ({
-                  method: input.method,
-                  redirect: "error" as const,
-                  signal: AbortSignal.timeout(30_000),
-                  headers: {
-                    Authorization: `Bearer ${input.apiToken}`,
-                    "Content-Type": "application/json",
-                  },
-                }),
+                onNone: () => ({ method: input.method, redirect: "error" as const, signal: AbortSignal.timeout(30_000), headers }),
                 onSome: (body) => ({
                   method: input.method,
                   redirect: "error" as const,
                   signal: AbortSignal.timeout(30_000),
-                  headers: {
-                    Authorization: `Bearer ${input.apiToken}`,
-                    "Content-Type": "application/json",
-                  },
+                  headers,
                   body: JSON.stringify(body),
                 }),
               });
@@ -356,12 +357,8 @@ export function makeCloudflareD1StateService(
               return response;
             }
             if (options.now() >= deadline || options.now() + options.retryIntervalMs > deadline) {
-              return yield* Effect.fail(
-                stateError(
-                  `Cloudflare D1 state store failed while ${input.doing} (${formatD1ErrorDetail(response.text, response.status)}).`,
-                  Option.some(response.status),
-                ),
-              );
+              const detail = formatD1ErrorDetail(response.text, response.status);
+              return yield* Effect.fail(stateError(`Cloudflare D1 state store failed while ${input.doing} (${detail}).`, Option.some(response.status)));
             }
           } else if (options.now() >= deadline || options.now() + options.retryIntervalMs > deadline) {
             return yield* Effect.fail(stateError(`Cloudflare D1 state store network error while ${input.doing}: ${attempt.failure}`));
@@ -378,11 +375,7 @@ export function makeCloudflareD1StateService(
     }): Effect.Effect<Option.Option<string>, AlchemyState.StateStoreError> =>
       Effect.gen(function* () {
         for (let page = 1; page <= MAX_D1_LIST_PAGES; page += 1) {
-          const query = new URLSearchParams({
-            name: input.databaseName,
-            per_page: "100",
-            page: String(page),
-          });
+          const query = new URLSearchParams({ name: input.databaseName, per_page: "100", page: String(page) });
           const response = yield* sendD1Request({
             apiToken: input.apiToken,
             method: "GET",
@@ -391,34 +384,23 @@ export function makeCloudflareD1StateService(
             doing: `looking up D1 state database "${input.databaseName}"`,
           });
           if (response.status < 200 || response.status >= 300) {
-            return yield* Effect.fail(
-              stateError(
-                `Cloudflare D1 state store could not list databases (${formatD1ErrorDetail(response.text, response.status)}).`,
-                Option.some(response.status),
-              ),
-            );
+            const detail = formatD1ErrorDetail(response.text, response.status);
+            return yield* Effect.fail(stateError(`Cloudflare D1 state store could not list databases (${detail}).`, Option.some(response.status)));
           }
           const decoded = yield* pipe(
             Schema.decodeUnknownEffect(Schema.fromJsonString(D1ListResponseSchema))(response.text),
             Effect.mapError((cause) => stateError(`Unexpected Cloudflare D1 list response shape: ${cause.message}`, Option.some(response.status))),
           );
           if (!decoded.success) {
-            return yield* Effect.fail(
-              stateError(
-                `Cloudflare D1 state store list call returned success=false (${formatD1ErrorDetail(response.text, response.status)}).`,
-                Option.some(response.status),
-              ),
-            );
+            const detail = formatD1ErrorDetail(response.text, response.status);
+            return yield* Effect.fail(stateError(`Cloudflare D1 state store list call returned success=false (${detail}).`, Option.some(response.status)));
           }
           const databases = Option.getOrElse(Option.flatten(decoded.result), () => []);
           const maybeExact = Arr.findFirst(databases, (db) => db.name === input.databaseName);
           if (Option.isSome(maybeExact)) {
             return Option.some(maybeExact.value.uuid);
           }
-          const totalPages = Option.getOrElse(
-            Option.flatMap(Option.flatten(decoded.result_info), (info) => info.total_pages),
-            () => 1,
-          );
+          const totalPages = Option.getOrElse(Option.flatMap(Option.flatten(decoded.result_info), (info) => info.total_pages), () => 1);
           if (page >= totalPages) {
             return Option.none();
           }
@@ -444,23 +426,17 @@ export function makeCloudflareD1StateService(
           doing: input.doing,
         });
         if (response.status < 200 || response.status >= 300) {
-          return yield* Effect.fail(
-            stateError(
-              `Cloudflare D1 state store query failed while ${input.doing} (${formatD1ErrorDetail(response.text, response.status)}).`,
-              Option.some(response.status),
-            ),
-          );
+          const detail = formatD1ErrorDetail(response.text, response.status);
+          return yield* Effect.fail(stateError(`Cloudflare D1 state store query failed while ${input.doing} (${detail}).`, Option.some(response.status)));
         }
         const decoded = yield* pipe(
           Schema.decodeUnknownEffect(Schema.fromJsonString(D1QueryResponseSchema))(response.text),
           Effect.mapError((cause) => stateError(`Unexpected Cloudflare D1 query response shape: ${cause.message}`, Option.some(response.status))),
         );
         if (!decoded.success) {
+          const detail = formatD1ErrorDetail(response.text, response.status);
           return yield* Effect.fail(
-            stateError(
-              `Cloudflare D1 state store query returned success=false while ${input.doing} (${formatD1ErrorDetail(response.text, response.status)}).`,
-              Option.some(response.status),
-            ),
+            stateError(`Cloudflare D1 state store query returned success=false while ${input.doing} (${detail}).`, Option.some(response.status)),
           );
         }
         const statements = Option.getOrElse(Option.flatten(decoded.result), () => []);
@@ -476,16 +452,13 @@ export function makeCloudflareD1StateService(
 
     const initialize = Effect.gen(function* () {
       const config = yield* resolveConfig();
+      const dbLookup = { accountId: config.accountId, apiToken: config.apiToken, databaseName: config.databaseName };
       let databaseId: string;
 
       if (Option.isSome(config.maybeDatabaseId)) {
         databaseId = config.maybeDatabaseId.value;
       } else {
-        const maybeExisting = yield* findDatabaseByName({
-          accountId: config.accountId,
-          apiToken: config.apiToken,
-          databaseName: config.databaseName,
-        });
+        const maybeExisting = yield* findDatabaseByName(dbLookup);
         if (Option.isSome(maybeExisting)) {
           databaseId = maybeExisting.value;
         } else {
@@ -497,41 +470,27 @@ export function makeCloudflareD1StateService(
             doing: `creating D1 state database "${config.databaseName}"`,
           });
           if (isAlreadyExistsResponse(createResponse)) {
-            const maybeRaced = yield* findDatabaseByName({
-              accountId: config.accountId,
-              apiToken: config.apiToken,
-              databaseName: config.databaseName,
-            });
+            const maybeRaced = yield* findDatabaseByName(dbLookup);
             if (Option.isNone(maybeRaced)) {
-              return yield* Effect.fail(
-                stateError(
-                  `Cloudflare D1 reported state database "${config.databaseName}" already exists, but it could not be found.`,
-                  Option.some(createResponse.status),
-                ),
-              );
+              const msg = `Cloudflare D1 reported state database "${config.databaseName}" already exists, but it could not be found.`;
+              return yield* Effect.fail(stateError(msg, Option.some(createResponse.status)));
             }
             databaseId = maybeRaced.value;
           } else if (createResponse.status < 200 || createResponse.status >= 300) {
+            const detail = formatD1ErrorDetail(createResponse.text, createResponse.status);
             return yield* Effect.fail(
-              stateError(
-                `Cloudflare D1 state store could not create database "${config.databaseName}" (${formatD1ErrorDetail(createResponse.text, createResponse.status)}).`,
-                Option.some(createResponse.status),
-              ),
+              stateError(`Cloudflare D1 state store could not create database "${config.databaseName}" (${detail}).`, Option.some(createResponse.status)),
             );
           } else {
             const decoded = yield* pipe(
               Schema.decodeUnknownEffect(Schema.fromJsonString(D1CreateResponseSchema))(createResponse.text),
-              Effect.mapError((cause) =>
-                stateError(`Unexpected Cloudflare D1 create response shape: ${cause.message}`, Option.some(createResponse.status)),
-              ),
+              Effect.mapError((cause) => stateError(`Unexpected Cloudflare D1 create response shape: ${cause.message}`, Option.some(createResponse.status))),
             );
             const maybeCreated = Option.flatten(decoded.result);
             if (!decoded.success || Option.isNone(maybeCreated)) {
+              const detail = formatD1ErrorDetail(createResponse.text, createResponse.status);
               return yield* Effect.fail(
-                stateError(
-                  `Cloudflare D1 state store could not create database "${config.databaseName}" (${formatD1ErrorDetail(createResponse.text, createResponse.status)}).`,
-                  Option.some(createResponse.status),
-                ),
+                stateError(`Cloudflare D1 state store could not create database "${config.databaseName}" (${detail}).`, Option.some(createResponse.status)),
               );
             }
             databaseId = maybeCreated.value.uuid;
@@ -556,11 +515,7 @@ export function makeCloudflareD1StateService(
         doing: "creating alchemy_stack_output table",
       });
 
-      return {
-        accountId: config.accountId,
-        apiToken: config.apiToken,
-        databaseId,
-      };
+      return { accountId: config.accountId, apiToken: config.apiToken, databaseId };
     });
 
     const ready = yield* Effect.cached(initialize);
@@ -572,12 +527,7 @@ export function makeCloudflareD1StateService(
     ): Effect.Effect<ReadonlyArray<Readonly<Record<string, unknown>>>, AlchemyState.StateStoreError> =>
       Effect.gen(function* () {
         const connection = yield* ready;
-        return yield* executeQuery({
-          ...connection,
-          sql,
-          params,
-          doing,
-        });
+        return yield* executeQuery({ ...connection, sql, params, doing });
       });
 
     const service: AlchemyState.StateService = {
@@ -585,39 +535,34 @@ export function makeCloudflareD1StateService(
       getVersion: () => Effect.succeed(AlchemyState.STATE_STORE_VERSION),
       listStacks: () =>
         pipe(
-          query(
-            "SELECT DISTINCT stack FROM alchemy_resource_state UNION SELECT DISTINCT stack FROM alchemy_stack_output ORDER BY stack",
-            [],
-            "listing stacks",
-          ),
+          query(LIST_STACKS_SQL, [], "listing stacks"),
           Effect.map((rows) => Arr.getSomes(rows.map((row) => readRowString(row, "stack")))),
         ),
       listStages: (stack: string) =>
         pipe(
-          query(
-            "SELECT DISTINCT stage FROM alchemy_resource_state WHERE stack = ? UNION SELECT DISTINCT stage FROM alchemy_stack_output WHERE stack = ? ORDER BY stage",
-            [stack, stack],
-            `listing stages for stack "${stack}"`,
-          ),
+          query(LIST_STAGES_SQL, [stack, stack], `listing stages for stack "${stack}"`),
           Effect.map((rows) => Arr.getSomes(rows.map((row) => readRowString(row, "stage")))),
         ),
       get: (request) =>
-        Effect.gen(function* () {
-          const rows = yield* query(
-            "SELECT data FROM alchemy_resource_state WHERE stack = ? AND stage = ? AND fqn = ?",
-            [request.stack, request.stage, request.fqn],
-            `reading resource "${request.fqn}"`,
-          );
-          const maybeData = Option.flatMap(Arr.head(rows), (row) => readRowString(row, "data"));
-          if (Option.isNone(maybeData)) {
-            return Option.getOrUndefined(Option.none<AlchemyState.PersistedState>());
-          }
-          const decoded = yield* decodeStatePayload(maybeData.value, `resource "${request.fqn}"`);
-          if (!isPersistedState(decoded)) {
-            return yield* Effect.fail(stateError(`Cloudflare D1 state store row for "${request.fqn}" is not a valid persisted Alchemy state.`));
-          }
-          return decoded;
-        }),
+        pipe(
+          Effect.gen(function* () {
+            const rows = yield* query(
+              "SELECT data FROM alchemy_resource_state WHERE stack = ? AND stage = ? AND fqn = ?",
+              [request.stack, request.stage, request.fqn],
+              `reading resource "${request.fqn}"`,
+            );
+            const maybeData = Option.flatMap(Arr.head(rows), (row) => readRowString(row, "data"));
+            if (Option.isNone(maybeData)) {
+              return Option.none<AlchemyState.PersistedState>();
+            }
+            const decoded = yield* decodeStatePayload(maybeData.value, `resource "${request.fqn}"`);
+            if (!isPersistedState(decoded)) {
+              return yield* Effect.fail(stateError(`Cloudflare D1 state store row for "${request.fqn}" is not a valid persisted Alchemy state.`));
+            }
+            return Option.some(decoded);
+          }),
+          Effect.map(Option.getOrUndefined),
+        ),
       getReplacedResources: (request) =>
         Effect.gen(function* () {
           const rows = yield* query(
@@ -644,13 +589,8 @@ export function makeCloudflareD1StateService(
             return yield* Effect.fail(stateError(`Cloudflare D1 state store could not serialize resource "${request.fqn}".`));
           }
           yield* query(
-            [
-              "INSERT INTO alchemy_resource_state (stack, stage, fqn, status, data, updated_at)",
-              "VALUES (?, ?, ?, ?, ?, ?)",
-              "ON CONFLICT (stack, stage, fqn) DO UPDATE",
-              "  SET status = excluded.status, data = excluded.data, updated_at = excluded.updated_at",
-            ].join("\n"),
-            [request.stack, request.stage, request.fqn, statusOfPersistedState(request.value), maybeSerialized.value, options.now()],
+            UPSERT_RESOURCE_STATE_SQL,
+            [request.stack, request.stage, request.fqn, request.value.status, maybeSerialized.value, options.now()],
             `writing resource "${request.fqn}"`,
           );
           return request.value;
@@ -693,18 +633,21 @@ export function makeCloudflareD1StateService(
           Effect.map((rows) => Arr.getSomes(rows.map((row) => readRowString(row, "fqn")))),
         ),
       getOutput: (request) =>
-        Effect.gen(function* () {
-          const rows = yield* query(
-            "SELECT data FROM alchemy_stack_output WHERE stack = ? AND stage = ?",
-            [request.stack, request.stage],
-            `reading stack output for "${request.stack}/${request.stage}"`,
-          );
-          const maybeData = Option.flatMap(Arr.head(rows), (row) => readRowString(row, "data"));
-          if (Option.isNone(maybeData)) {
-            return Option.getOrUndefined(Option.none<unknown>());
-          }
-          return yield* decodeStatePayload(maybeData.value, `stack output "${request.stack}/${request.stage}"`);
-        }),
+        pipe(
+          Effect.gen(function* () {
+            const rows = yield* query(
+              "SELECT data FROM alchemy_stack_output WHERE stack = ? AND stage = ?",
+              [request.stack, request.stage],
+              `reading stack output for "${request.stack}/${request.stage}"`,
+            );
+            const maybeData = Option.flatMap(Arr.head(rows), (row) => readRowString(row, "data"));
+            if (Option.isNone(maybeData)) {
+              return Option.none<unknown>();
+            }
+            return Option.some(yield* decodeStatePayload(maybeData.value, `stack output "${request.stack}/${request.stage}"`));
+          }),
+          Effect.map(Option.getOrUndefined),
+        ),
       setOutput: (request) =>
         Effect.gen(function* () {
           const maybeSerialized = yield* encodeStatePayload(request.value, `stack output "${request.stack}/${request.stage}"`);
@@ -717,12 +660,7 @@ export function makeCloudflareD1StateService(
             return request.value;
           }
           yield* query(
-            [
-              "INSERT INTO alchemy_stack_output (stack, stage, data, updated_at)",
-              "VALUES (?, ?, ?, ?)",
-              "ON CONFLICT (stack, stage) DO UPDATE",
-              "  SET data = excluded.data, updated_at = excluded.updated_at",
-            ].join("\n"),
+            UPSERT_STACK_OUTPUT_SQL,
             [request.stack, request.stage, maybeSerialized.value, options.now()],
             `writing stack output for "${request.stack}/${request.stage}"`,
           );
