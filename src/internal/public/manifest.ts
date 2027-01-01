@@ -23,22 +23,23 @@ export const JIVE_ALCHEMY_OFFLINE_STATE_ENV = "JIVE_ALCHEMY_OFFLINE_STATE";
 /** Matches Alchemy's `--stage` and `$ALCHEMY_STAGE` validation pattern. */
 export const ALCHEMY_STAGE_PATTERN = /^[a-z0-9]+(?:[-_a-z0-9]+)*$/i;
 
-/** Matches valid Jive OIDC `backend-host.deployment` grant instance names (1-63 lowercase alphanumeric + hyphens). */
+/** Matches valid Jive `backend-host.deployment` grant instance names (1-63 lowercase alphanumeric + hyphens). */
 export const DEPLOYMENT_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 /** Matches valid Cloudflare D1 database IDs (UUID or alphanumeric-hyphen identifier, no path characters). */
 export const D1_DATABASE_ID_PATTERN = /^[a-z0-9-]+$/i;
 
 const JiveConnectionId = Schema.NonEmptyString.check(Schema.isPattern(/^cloudflare:[a-z0-9]+$/)).annotate({
-  description: 'Jive Cloudflare connector connection ID (e.g. "cloudflare:jd7bbgawdzscjkt4v8ne88b5r98mgeft").',
+  description:
+    "@deprecated Hardcoded connection IDs are retired; cicd deploy resolves the repository's bound backend-host.deployment connection via organization CI sessions.",
 });
 
 const DeploymentName = Schema.NonEmptyString.check(Schema.isPattern(DEPLOYMENT_NAME_PATTERN)).annotate({
-  description: 'Jive OIDC backend-host.deployment grant instance override (e.g. "jive-skill-sync", "jive-edge").',
+  description: 'Jive backend-host.deployment grant instance override (e.g. "jive-skill-sync", "jive-edge").',
 });
 
 const D1DatabaseId = Schema.NonEmptyString.check(Schema.isPattern(D1_DATABASE_ID_PATTERN)).annotate({
-  description: "Cloudflare D1 database ID to poll for OIDC token readiness before alchemy deploy.",
+  description: "Cloudflare D1 database ID to poll for freshly issued deploy token readiness before alchemy deploy.",
 });
 
 const PositiveIntegerMs = Schema.Finite.check(Schema.isInt(), Schema.isGreaterThan(0));
@@ -139,7 +140,7 @@ export function resolveCloudflareConfig(packageJson: PackageJson): CloudflareCon
 }
 
 /**
- * Resolves the Jive OIDC `backend-host.deployment` grant instance name for a deployment environment, checking:
+ * Resolves the Jive `backend-host.deployment` grant instance name for a deployment environment, checking:
  * 1. `jive.cloudflare.environments[environment].deploymentName`
  * 2. `jive.cloudflare.deploymentName`
  * 3. `packageName` from `package.json`.

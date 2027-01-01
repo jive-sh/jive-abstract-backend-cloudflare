@@ -114,6 +114,7 @@ export interface DeployBackendResult {
   readonly environment: string;
   readonly stage: string;
   readonly credentialsSource: CloudflareCredentials["source"];
+  readonly maybeConnectionId: Option.Option<string>;
   readonly workerCount: number;
 }
 
@@ -402,10 +403,13 @@ export function verifyBuildArtifacts(input: VerifyBuildArtifactsInput): Effect.E
 /**
  * Full Alchemy Cloudflare deployment orchestration:
  * 1. Audits `alchemy.run.ts`, `src/workers/*.ts`, and secret hygiene.
- * 2. Resolves target Alchemy stage and per-environment overrides (`adopt`, `force`, `connection`, `deploymentName`, D1 readiness).
- * 3. Resolves Cloudflare credentials (`CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` or Jive OIDC).
- * 4. If using freshly minted Jive OIDC credentials and D1 readiness database IDs are configured, polls Cloudflare D1 (`SELECT 1`) until HTTP 200.
- * 5. Runs `alchemy deploy --yes --no-input --stage <stage>` under Bun via `OSPlatform`.
+ * 2. Resolves target Alchemy stage and per-environment overrides (`adopt`, `force`, `deploymentName`, D1 readiness).
+ * 3. Resolves Cloudflare credentials through organization CI sessions (`POST /ci/session` -> `connectors:discover` ->
+ *    `connectors:issue`) in CI, or local `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` outside CI.
+ * 4. If using freshly minted organization CI session credentials and D1 readiness database IDs are configured, polls
+ *    Cloudflare D1 (`SELECT 1`) until HTTP 200 (retrying transient HTTP 401/403 propagation delays).
+ * 5. Strips GitHub Actions OIDC request variables and runs `alchemy deploy --yes --no-input --stage <stage>` under Bun
+ *    via `OSPlatform`.
  */
 export function deployBackend(input: DeployBackendInput): Effect.Effect<DeployBackendResult, string, FileSystem.FileSystem | OSPlatformService> {
   return Effect.gen(function* () {
@@ -413,10 +417,15 @@ export function deployBackend(input: DeployBackendInput): Effect.Effect<DeployBa
     const audited = yield* auditBackend(input.rootDir, input.cloudflare);
 
     const maybeEnvConfig = Option.flatMap(input.cloudflare.environments, (envs) => Record.get(envs, input.environment));
-    const maybeConnection = Option.orElse(
+    const maybeLegacyConnection = Option.orElse(
       Option.flatMap(maybeEnvConfig, (cfg) => cfg.connection),
       () => input.cloudflare.connection,
     );
+    if (Option.isSome(maybeLegacyConnection)) {
+      yield* Effect.logWarning(
+        `jive.cloudflare.connection ("${maybeLegacyConnection.value}") is deprecated and ignored: cicd deploy resolves the repository's bound backend-host.deployment connection through organization CI sessions. Remove "connection" from package.json.`,
+      );
+    }
     const maybeDeploymentName = Option.orElse(
       Option.flatMap(maybeEnvConfig, (cfg) => cfg.deploymentName),
       () => input.cloudflare.deploymentName,
@@ -445,14 +454,13 @@ export function deployBackend(input: DeployBackendInput): Effect.Effect<DeployBa
       organization,
       stackName: input.packageName,
       maybeDeploymentName,
-      maybeConnection,
       environment: input.env,
       fetchFn: input.fetchFn,
       now: input.now,
     });
     input.maskSecret(credentials.apiToken);
 
-    if (credentials.source === "jive-oidc") {
+    if (credentials.source === "jive-ci-session") {
       for (const databaseId of d1Readiness.databaseIds) {
         yield* waitForD1Access({
           accountId: credentials.accountId,
@@ -500,6 +508,7 @@ export function deployBackend(input: DeployBackendInput): Effect.Effect<DeployBa
       environment: input.environment,
       stage,
       credentialsSource: credentials.source,
+      maybeConnectionId: credentials.maybeConnectionId,
       workerCount: audited.workers.length,
     };
   });

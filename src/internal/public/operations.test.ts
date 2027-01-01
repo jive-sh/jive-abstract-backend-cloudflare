@@ -21,6 +21,8 @@ import {
 
 const VALID_ACCOUNT_ID = "abcdef0123456789abcdef0123456789";
 const VALID_D1_ID = "12345678-1234-1234-1234-123456789abc";
+const VALID_CI_SESSION_TOKEN = "jive_org_ci.eyJ2IjoxfQ.macsig456";
+const BOUND_CONNECTION_ID = "cloudflare:jd7bbgawdzscjkt4v8ne88b5r98mgeft";
 
 const PIPELINE_CONTEXT: PipelineContext = {
   provider: "Github",
@@ -92,6 +94,46 @@ function makeFixtureBackendDir(): string {
   );
   writeFileSync(join(dir, "src", "workers", "api.ts"), 'export default { fetch() { return new Response("ok"); } };\n');
   return dir;
+}
+
+function makeDiscoveredCatalogEnvelope() {
+  return {
+    status: "success",
+    value: {
+      status: "discovered",
+      organization: "jive-sh",
+      canManage: false,
+      connectors: [
+        {
+          connector: "cloudflare",
+          mount: "cloudflare",
+          name: "Cloudflare",
+          providers: [{ provider: "backend-host", resourceTypes: [{ name: "deployment" }] }],
+          connections: [
+            {
+              ref: "cloudflare.default",
+              connector: "cloudflare",
+              id: "default",
+              mount: "cloudflare",
+              connectionId: BOUND_CONNECTION_ID,
+              enabled: [{ provider: "backend-host", resourceType: "deployment" }],
+            },
+          ],
+        },
+      ],
+      defaults: {},
+      bindings: [
+        {
+          scopeKind: "repository",
+          scopeId: "421",
+          provider: "backend-host",
+          resource: "deployment",
+          ref: "cloudflare.default",
+          connectionId: BOUND_CONNECTION_ID,
+        },
+      ],
+    },
+  };
 }
 
 const unusedFetch: HttpFetch = async () => {
@@ -302,7 +344,7 @@ describe("resolveD1ReadinessConfig & deployBackend (cicd deploy)", () => {
     });
   });
 
-  test("runs alchemy deploy --yes --no-input --stage <stage> with mocked OSPlatform and env credentials (skips D1 polling)", async () => {
+  test("runs alchemy deploy locally with env credentials outside CI (skips D1 polling)", async () => {
     const dir = makeFixtureBackendDir();
     try {
       const fakeOs = makeFakeOSPlatform(dir, () => ({
@@ -336,8 +378,6 @@ describe("resolveD1ReadinessConfig & deployBackend (cicd deploy)", () => {
             PATH: "/usr/bin",
             CLOUDFLARE_ACCOUNT_ID: VALID_ACCOUNT_ID,
             CLOUDFLARE_API_TOKEN: "cf-secret-token",
-            ACTIONS_ID_TOKEN_REQUEST_TOKEN: "must-be-stripped",
-            ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.invalid",
           },
           fetchFn: unusedFetch,
           sleep: noopSleep,
@@ -354,6 +394,7 @@ describe("resolveD1ReadinessConfig & deployBackend (cicd deploy)", () => {
         environment: "Production",
         stage: "prod",
         credentialsSource: "environment",
+        maybeConnectionId: Option.none(),
         workerCount: 1,
       });
       expect(masked).toEqual(["cf-secret-token"]);
@@ -369,7 +410,6 @@ describe("resolveD1ReadinessConfig & deployBackend (cicd deploy)", () => {
           expect(Record.get(maybeCall.value.maybeEnv.value, "CLOUDFLARE_ACCOUNT_ID")).toEqual(Option.some(VALID_ACCOUNT_ID));
           expect(Record.get(maybeCall.value.maybeEnv.value, "CLOUDFLARE_API_TOKEN")).toEqual(Option.some("cf-secret-token"));
           expect(Record.get(maybeCall.value.maybeEnv.value, "ALCHEMY_STAGE")).toEqual(Option.some("prod"));
-          expect(Record.get(maybeCall.value.maybeEnv.value, "ACTIONS_ID_TOKEN_REQUEST_TOKEN")).toEqual(Option.none());
         }
       }
     } finally {
@@ -377,13 +417,52 @@ describe("resolveD1ReadinessConfig & deployBackend (cicd deploy)", () => {
     }
   });
 
-  test("issues Jive OIDC credentials with deploymentName override, polls D1 readiness until 200, then invokes alchemy deploy", async () => {
+  test("refuses static CLOUDFLARE_API_TOKEN in CI before spawning alchemy deploy", async () => {
+    const dir = makeFixtureBackendDir();
+    try {
+      const fakeOs = makeFakeOSPlatform(dir, () => ({
+        exitCode: 0,
+        stdout: "Should not run",
+        stderr: "",
+      }));
+      const layer = Layer.mergeAll(BunFileSystem.layer, fakeOs.layer);
+
+      const err = await Effect.runPromise(
+        Effect.flip(
+          deployBackend({
+            rootDir: dir,
+            packageName: "jive-edge",
+            cloudflare: DEFAULT_CLOUDFLARE_CONFIG,
+            environment: "Production",
+            context: PIPELINE_CONTEXT,
+            env: {
+              GITHUB_ACTIONS: "true",
+              CLOUDFLARE_ACCOUNT_ID: VALID_ACCOUNT_ID,
+              CLOUDFLARE_API_TOKEN: "static-ci-secret",
+            },
+            fetchFn: unusedFetch,
+            sleep: noopSleep,
+            now: () => 1_000,
+            maskSecret: () => {},
+          }).pipe(Effect.provide(layer)),
+        ),
+      );
+
+      expect(err).toContain("retired and not permitted in CI");
+      expect(fakeOs.calls).toHaveLength(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("exchanges org CI session, resolves bound connection without hardcoded connection ID, polls D1 (401 -> 403 -> 200), strips OIDC env, and invokes alchemy deploy", async () => {
     const dir = makeFixtureBackendDir();
     try {
       const timeline: Array<string> = [];
       let d1Attempts = 0;
       let currentTime = 5_000;
       const issuePayloads: Array<unknown> = [];
+      const masked: Array<string> = [];
 
       const fakeOs = makeFakeOSPlatform(dir, () => {
         timeline.push("alchemy-deploy");
@@ -404,18 +483,35 @@ describe("resolveD1ReadinessConfig & deployBackend (cicd deploy)", () => {
             value: "https://jive-sh.convex.cloud",
           });
         }
-        if (url === "https://jive-sh.convex.site/ci/connectors/issue") {
-          timeline.push("jive-issue");
+        if (url === "https://jive-sh.convex.site/ci/session") {
+          timeline.push("ci-session");
+          return Response.json({
+            status: "authenticated",
+            sessionToken: VALID_CI_SESSION_TOKEN,
+            expiresAt: 60_000,
+            kind: "job",
+            holder: "repository:421",
+          });
+        }
+        if (url === "https://jive-sh.convex.cloud/api/query") {
+          timeline.push("connectors-discover");
+          return Response.json(makeDiscoveredCatalogEnvelope());
+        }
+        if (url === "https://jive-sh.convex.cloud/api/action") {
+          timeline.push("connectors-issue");
           const maybeBody = Option.fromNullishOr(init.body);
           if (Option.isSome(maybeBody) && typeof maybeBody.value === "string") {
             issuePayloads.push(JSON.parse(maybeBody.value));
           }
           return Response.json({
-            status: "issued",
-            expiresAt: 60_000,
-            variables: {
-              CLOUDFLARE_ACCOUNT_ID: VALID_ACCOUNT_ID,
-              CLOUDFLARE_API_TOKEN: "oidc-cf-token",
+            status: "success",
+            value: {
+              status: "issued",
+              expiresAt: 60_000,
+              variables: {
+                CLOUDFLARE_ACCOUNT_ID: VALID_ACCOUNT_ID,
+                CLOUDFLARE_API_TOKEN: "session-cf-token",
+              },
             },
           });
         }
@@ -423,11 +519,14 @@ describe("resolveD1ReadinessConfig & deployBackend (cicd deploy)", () => {
           d1Attempts += 1;
           timeline.push(`d1-poll-${d1Attempts}`);
           if (d1Attempts === 1) {
+            return new Response("Authentication error 10000", { status: 401 });
+          }
+          if (d1Attempts === 2) {
             return new Response("Authentication error 10000", { status: 403 });
           }
           return Response.json({ success: true });
         }
-        return new Response("unexpected", { status: 500 });
+        return new Response(`unexpected ${url}`, { status: 500 });
       };
 
       const result = await Effect.runPromise(
@@ -436,7 +535,6 @@ describe("resolveD1ReadinessConfig & deployBackend (cicd deploy)", () => {
           packageName: "@jive-sh/skill-sync-service",
           cloudflare: {
             ...DEFAULT_CLOUDFLARE_CONFIG,
-            connection: Option.some("cloudflare:jd7bbgawdzscjkt4v8ne88b5r98mgeft"),
             deploymentName: Option.some("jive-skill-sync"),
             d1ReadinessDatabaseIds: Option.some([VALID_D1_ID]),
             d1ReadinessTimeoutMs: Option.some(10_000),
@@ -445,6 +543,8 @@ describe("resolveD1ReadinessConfig & deployBackend (cicd deploy)", () => {
           environment: "Production",
           context: PIPELINE_CONTEXT,
           env: {
+            GITHUB_ACTIONS: "true",
+            GITHUB_REPOSITORY_ID: "421",
             ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.github.invalid/token",
             ACTIONS_ID_TOKEN_REQUEST_TOKEN: "actions-bearer",
           },
@@ -453,22 +553,40 @@ describe("resolveD1ReadinessConfig & deployBackend (cicd deploy)", () => {
             currentTime += ms;
           },
           now: () => currentTime,
-          maskSecret: () => {},
+          maskSecret: (secret) => {
+            masked.push(secret);
+          },
         }).pipe(Effect.provide(layer)),
       );
 
-      expect(result.credentialsSource).toBe("jive-oidc");
+      expect(result.credentialsSource).toBe("jive-ci-session");
+      expect(result.maybeConnectionId).toEqual(Option.some(BOUND_CONNECTION_ID));
       expect(result.stage).toBe("production");
+      expect(masked).toEqual(["session-cf-token"]);
       expect(fakeOs.calls).toHaveLength(1);
-      expect(timeline).toEqual(["jive-issue", "d1-poll-1", "d1-poll-2", "alchemy-deploy"]);
+      const maybeCall = Option.fromUndefinedOr(fakeOs.calls[0]);
+      expect(Option.isSome(maybeCall)).toBe(true);
+      if (Option.isSome(maybeCall) && Option.isSome(maybeCall.value.maybeEnv)) {
+        expect(Record.get(maybeCall.value.maybeEnv.value, "ACTIONS_ID_TOKEN_REQUEST_URL")).toEqual(Option.none());
+        expect(Record.get(maybeCall.value.maybeEnv.value, "ACTIONS_ID_TOKEN_REQUEST_TOKEN")).toEqual(Option.none());
+        expect(Record.get(maybeCall.value.maybeEnv.value, "CLOUDFLARE_API_TOKEN")).toEqual(Option.some("session-cf-token"));
+        expect(Record.get(maybeCall.value.maybeEnv.value, "CLOUDFLARE_ACCOUNT_ID")).toEqual(Option.some(VALID_ACCOUNT_ID));
+      }
+
+      expect(timeline).toEqual(["ci-session", "connectors-discover", "connectors-issue", "d1-poll-1", "d1-poll-2", "d1-poll-3", "alchemy-deploy"]);
       expect(issuePayloads).toEqual([
         {
-          connection: "cloudflare:jd7bbgawdzscjkt4v8ne88b5r98mgeft",
-          grant: {
-            resourceType: "deployment",
-            instance: "jive-skill-sync",
-            permission: "deploy",
+          path: "connectors:issue",
+          args: {
+            connection: BOUND_CONNECTION_ID,
+            grant: {
+              resourceType: "deployment",
+              instance: "jive-skill-sync",
+              permission: "deploy",
+            },
+            sessionToken: VALID_CI_SESSION_TOKEN,
           },
+          format: "convex_encoded_json",
         },
       ]);
     } finally {
@@ -476,7 +594,7 @@ describe("resolveD1ReadinessConfig & deployBackend (cicd deploy)", () => {
     }
   });
 
-  test("aborts before spawning alchemy deploy when D1 OIDC token readiness times out", async () => {
+  test("aborts before spawning alchemy deploy when D1 token readiness times out", async () => {
     const dir = makeFixtureBackendDir();
     try {
       let currentTime = 0;
@@ -490,19 +608,26 @@ describe("resolveD1ReadinessConfig & deployBackend (cicd deploy)", () => {
       const mockFetch: HttpFetch = async (input) => {
         const url = typeof input === "string" ? input : input.toString();
         if (url.startsWith("https://oidc.github.invalid/token")) return Response.json({ value: "oidc-jwt" });
-        if (url === "https://api.jive.sh/api/query") {
+        if (url === "https://jive-sh.convex.site/ci/session") {
           return Response.json({
-            status: "success",
-            value: "https://jive-sh.convex.cloud",
+            status: "authenticated",
+            sessionToken: VALID_CI_SESSION_TOKEN,
+            expiresAt: 60_000,
+            kind: "job",
+            holder: "repository:421",
           });
         }
-        if (url === "https://jive-sh.convex.site/ci/connectors/issue") {
+        if (url === "https://jive-sh.convex.cloud/api/query") return Response.json(makeDiscoveredCatalogEnvelope());
+        if (url === "https://jive-sh.convex.cloud/api/action") {
           return Response.json({
-            status: "issued",
-            expiresAt: 60_000,
-            variables: {
-              CLOUDFLARE_ACCOUNT_ID: VALID_ACCOUNT_ID,
-              CLOUDFLARE_API_TOKEN: "oidc-cf-token",
+            status: "success",
+            value: {
+              status: "issued",
+              expiresAt: 60_000,
+              variables: {
+                CLOUDFLARE_ACCOUNT_ID: VALID_ACCOUNT_ID,
+                CLOUDFLARE_API_TOKEN: "session-cf-token",
+              },
             },
           });
         }
@@ -519,13 +644,15 @@ describe("resolveD1ReadinessConfig & deployBackend (cicd deploy)", () => {
             packageName: "@jive-sh/skill-sync-service",
             cloudflare: {
               ...DEFAULT_CLOUDFLARE_CONFIG,
-              connection: Option.some("cloudflare:jd7bbgawdzscjkt4v8ne88b5r98mgeft"),
               d1ReadinessTimeoutMs: Option.some(4_000),
               d1ReadinessIntervalMs: Option.some(2_000),
             },
             environment: "Production",
             context: PIPELINE_CONTEXT,
             env: {
+              GITHUB_ACTIONS: "true",
+              GITHUB_REPOSITORY_ID: "421",
+              JIVE_ORGANIZATION_HTTP_URL: "https://jive-sh.convex.site",
               ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.github.invalid/token",
               ACTIONS_ID_TOKEN_REQUEST_TOKEN: "actions-bearer",
               [JIVE_CLOUDFLARE_D1_READINESS_IDS_ENV]: VALID_D1_ID,
