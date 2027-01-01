@@ -22,4 +22,4 @@ All six Jive CI/CD hooks (`build-plan`, `build`, `audit`, `deploy-plan`, `upload
 
 - `bun run jive:cicd:build` validates `alchemy.run.ts` + `src/workers/*.ts` and runs Alchemy verification/plan.
 - `bun run jive:cicd:audit` runs type-checking, tests, linting, formatting, Renovate validation, Worker checks, and plaintext secret auditing.
-- `bun run jive:cicd:deploy` resolves Cloudflare credentials via Jive OIDC (or `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID`) and runs `alchemy deploy`.
+- `bun run jive:cicd:deploy` resolves short-lived Cloudflare credentials through Jive organization CI sessions (`POST /ci/session`, `connectors:discover`, `connectors:issue`) in CI (or local-only `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` outside CI) and runs `alchemy deploy`.

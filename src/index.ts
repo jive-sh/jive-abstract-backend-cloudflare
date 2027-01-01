@@ -5,7 +5,7 @@
  * - Hardcoded plaintext secret auditing (`findPlaintextSecretsInSource`, `auditBackendSecrets`, `formatPlaintextSecretFindings`)
  * - Package manifest schemas (`PackageJsonSchema`, `CloudflareConfigSchema`, `CloudflareEnvironmentConfigSchema`)
  * - Jive CI/CD plan computation (`computeBuildPlan`, `computeDeployPlan`, `computeLegacyDeployPlan`, `resolveWorkerUrl`, `resolveDeployStage`)
- * - Cloudflare credential resolution (env vars + Jive OIDC), D1 token-readiness polling (`waitForD1Access`), and Alchemy build/artifact/deploy orchestration
+ * - Cloudflare credential resolution (organization CI sessions in CI + local env vars outside CI), D1 token-readiness polling (`waitForD1Access`), and Alchemy build/artifact/deploy orchestration
  */
 
 export {
@@ -97,19 +97,30 @@ export {
   ACTIONS_ID_TOKEN_REQUEST_TOKEN_ENV,
   ACTIONS_ID_TOKEN_REQUEST_URL_ENV,
   ALCHEMY_STAGE_ENV,
+  BACKEND_HOST_PROVIDER,
+  CI_ENV,
+  CI_SESSION_PATH,
   CLOUDFLARE_ACCOUNT_ID_ENV,
   CLOUDFLARE_API_TOKEN_ENV,
   DEFAULT_JIVE_DIRECTORY_URL,
+  DEPLOYMENT_RESOURCE,
+  DiscoveredCatalogSchema,
+  GITHUB_ACTIONS_ENV,
+  GITHUB_REPOSITORY_ID_ENV,
   JIVE_CLOUDFLARE_CONNECTION_ENV,
   JIVE_CLOUDFLARE_D1_READINESS_IDS_ENV,
   JIVE_DIRECTORY_URL_ENV,
+  JIVE_ORGANIZATION_HTTP_URL_ENV,
   buildAlchemyDeployEnv,
   hasEnvironmentCloudflareCredentials,
+  isCiEnvironment,
   issueJiveCloudflareCredentials,
   parseD1ReadinessDatabaseIdsEnv,
   resolveCloudflareCredentials,
+  resolveDeploymentConnectionId,
   waitForD1Access,
   type CloudflareCredentials,
+  type DiscoveredCatalog,
   type HttpFetch,
   type IssueCredentialsInput,
   type WaitForD1AccessInput,
