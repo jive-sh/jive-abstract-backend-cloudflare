@@ -18,6 +18,7 @@ import {
   JIVE_ALCHEMY_OFFLINE_STATE_ENV,
   type CloudflareConfig,
 } from "./manifest";
+import * as offlineVerify from "./offline-verify" with { type: "text" };
 import { resolveDeployStage } from "./plans";
 import { auditBackendSecrets, formatPlaintextSecretFindings } from "./secrets-audit";
 import { discoverAndValidateWorkers, validateStackEntrypoint, type ValidatedStackEntrypoint, type ValidatedWorker } from "./workers";
@@ -122,19 +123,12 @@ const defaultSleep = (ms: number): Promise<void> =>
     setTimeout(resolveTimer, ms);
   });
 
-const OFFLINE_VERIFY_SCRIPT = [
-  'import * as Alchemist from "alchemy/Alchemist";',
-  'import { Effect } from "effect";',
-  "const entrypoint = process.argv[1];",
-  "const stage = process.argv[2];",
-  "if (!entrypoint || !stage) { console.error('Missing entrypoint or stage argument'); process.exit(1); }",
-  "const program = Effect.gen(function* () {",
-  "  const stack = yield* Alchemist.importStack(entrypoint);",
-  '  const plan = yield* Alchemist.plan({ stack, operation: "deploy", stage, dev: true });',
-  "  console.log(JSON.stringify({ stackName: stack.stackName, summary: plan.summary, resourceCount: plan.resources.length }));",
-  "}).pipe(Effect.scoped, Effect.provide(Alchemist.layer()));",
-  "await Effect.runPromise(program);",
-].join("\n");
+/**
+ * offline-verify.ts, as Bun gives `import * as script from "./file" with { type: "text" }`: a namespace whose default is
+ * the file's source. Embedded as text because the published CLI is a compiled binary with no source files on disk for
+ * `bun -e` to run; the namespace form is what TypeScript, which knows only the file's own exports, accepts.
+ */
+const OFFLINE_VERIFY_SCRIPT = Schema.decodeUnknownSync(Schema.Struct({ default: Schema.String }))(offlineVerify).default;
 
 function formatProcessFailure(label: string, result: ProcessResult): string {
   const stderr = result.stderr.trim();
