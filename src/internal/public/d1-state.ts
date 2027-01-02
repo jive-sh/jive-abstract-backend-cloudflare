@@ -8,6 +8,7 @@ import {
   DEFAULT_D1_READINESS_TIMEOUT_MS,
   type HttpFetch,
 } from "./credentials";
+import { effectHttpFetch } from "./http-fetch";
 import { D1_DATABASE_ID_PATTERN } from "./manifest";
 
 /** Default Cloudflare D1 database name used to persist Alchemy stack state across ephemeral CI runs. */
@@ -93,7 +94,6 @@ export interface CloudflareD1StateOptions {
   readonly now: () => number;
 }
 
-const defaultFetch: HttpFetch = (input, init) => fetch(input, init);
 const defaultSleep = (ms: number): Promise<void> =>
   new Promise((resolveTimer) => {
     setTimeout(resolveTimer, ms);
@@ -109,7 +109,7 @@ export const DEFAULT_CLOUDFLARE_D1_STATE_OPTIONS: CloudflareD1StateOptions = {
   apiBaseUrl: CLOUDFLARE_API_BASE_URL,
   retryTimeoutMs: DEFAULT_D1_READINESS_TIMEOUT_MS,
   retryIntervalMs: DEFAULT_D1_READINESS_INTERVAL_MS,
-  fetchFn: defaultFetch,
+  fetchFn: effectHttpFetch,
   sleep: defaultSleep,
   now: () => Date.now(),
 };

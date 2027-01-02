@@ -10,6 +10,7 @@ import {
   type CloudflareCredentials,
   type HttpFetch,
 } from "./credentials";
+import { effectHttpFetch } from "./http-fetch";
 import {
   DEFAULT_D1_READINESS_INTERVAL_MS,
   DEFAULT_D1_READINESS_TIMEOUT_MS,
@@ -117,7 +118,6 @@ export interface DeployBackendResult {
   readonly workerCount: number;
 }
 
-const defaultFetch: HttpFetch = (input, init) => fetch(input, init);
 const defaultSleep = (ms: number): Promise<void> =>
   new Promise((resolveTimer) => {
     setTimeout(resolveTimer, ms);
@@ -516,7 +516,7 @@ export function maskSecretCommand(value: string): string {
 
 /** Default runtime dependencies for `deployBackend` when invoked from the CLI. */
 export const DEFAULT_DEPLOY_RUNTIME = {
-  fetchFn: defaultFetch,
+  fetchFn: effectHttpFetch,
   sleep: defaultSleep,
   now: () => Date.now(),
   maskSecret: (secret: string) => {
