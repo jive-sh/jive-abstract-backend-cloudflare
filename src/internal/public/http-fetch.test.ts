@@ -80,9 +80,9 @@ describe("effectHttpFetch", () => {
       expect(postReq.method).toBe("POST");
       expect(postReq.path).toBe("/d1/query");
       expect(postReq.body).toBe(postBody);
-      expect(postReq.headers["authorization"]).toBe("Bearer test-deploy-token");
-      expect(postReq.headers["content-type"]).toBe("application/json");
-      expect(postReq.headers["content-length"]).toBe(String(Buffer.byteLength(postBody)));
+      expect(Option.fromUndefinedOr(postReq.headers["authorization"])).toEqual(Option.some("Bearer test-deploy-token"));
+      expect(Option.fromUndefinedOr(postReq.headers["content-type"])).toEqual(Option.some("application/json"));
+      expect(Option.fromUndefinedOr(postReq.headers["content-length"])).toEqual(Option.some(String(Buffer.byteLength(postBody))));
       for (const traceHeader of TRACE_HEADERS) {
         expect(Object.hasOwn(postReq.headers, traceHeader)).toBe(false);
       }
@@ -91,8 +91,8 @@ describe("effectHttpFetch", () => {
       expect(getReq.method).toBe("GET");
       expect(getReq.path).toBe("/token?audience=jive-organization%3Ajive-sh");
       expect(getReq.body).toBe("");
-      expect(getReq.headers["authorization"]).toBe("Bearer oidc-secret");
-      expect(getReq.headers["content-type"]).toBe("application/json");
+      expect(Option.fromUndefinedOr(getReq.headers["authorization"])).toEqual(Option.some("Bearer oidc-secret"));
+      expect(Option.fromUndefinedOr(getReq.headers["content-type"])).toEqual(Option.some("application/json"));
       for (const traceHeader of TRACE_HEADERS) {
         expect(Object.hasOwn(getReq.headers, traceHeader)).toBe(false);
       }
